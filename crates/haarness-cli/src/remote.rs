@@ -5,7 +5,11 @@ use haarness_protocol::{WorkspaceInfo, WorkspaceListResponse};
 use haarness_server::remote::{
     BrowseOptions, DirectoryEntry, DirectoryListing, WorkspaceHost, WorkspaceTarget,
 };
-use std::{collections::HashMap, path::PathBuf, sync::Arc};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 use tokio::sync::Mutex;
 
 /// Chats without a project (the chat home) are this computer's alone.
@@ -108,10 +112,14 @@ impl Host {
             "Project is closed on this remote host; open its folder to reconnect"
         );
         let paths = self.paths.clone();
-        let workspace = tokio::task::spawn_blocking(move || {
-            Ok::<_, anyhow::Error>(paths.workspace_manager()?.get(&id)?)
+        let (workspace, inside_chat_home) = tokio::task::spawn_blocking(move || {
+            let manager = paths.workspace_manager()?;
+            let workspace = manager.get(&id)?;
+            let inside = manager.is_inside_chat_home(Path::new(&workspace.path))?;
+            Ok::<_, anyhow::Error>((workspace, inside))
         })
         .await??;
+        ensure!(!inside_chat_home, CHAT_HOME_STAYS);
         ensure!(chat || !workspace.chat_home, CHAT_HOME_STAYS);
         let lock = self
             .locks
@@ -307,6 +315,85 @@ mod tests {
         let listing = host.browse(None, BrowseOptions::default()).await.unwrap();
         let home = dunce::canonicalize(directories::BaseDirs::new().unwrap().home_dir()).unwrap();
         assert_eq!(listing.path, home.display().to_string());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn folders_inside_the_chat_home_are_refused_by_host_open_catalog_and_resolve() {
+        let root = std::env::temp_dir().join(format!(
+            "haarness-remote-chat-subfolder-{}",
+            uuid::Uuid::now_v7()
+        ));
+        let home = root.join("Chat folders");
+        let chat_dir = home.join("2026-12-08/chat-6532");
+        std::fs::create_dir_all(&chat_dir).unwrap();
+        let paths = crate::Paths::new(Some(&root.join("data"))).unwrap();
+        let home_ws = paths
+            .workspace_manager()
+            .unwrap()
+            .register_chat_home(&home)
+            .unwrap();
+        let host = Host {
+            paths: paths.clone(),
+            workspace: std::path::PathBuf::from(&home_ws.path),
+            url: "http://127.0.0.1:1".into(),
+            token: "home-token".into(),
+            trust: false,
+            locks: tokio::sync::Mutex::default(),
+        };
+
+        // `open` refuses a subfolder inside the chat home.
+        let opened = host.open(chat_dir.display().to_string()).await;
+        assert!(
+            opened
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("inside the chat home")
+        );
+
+        // Even if an older version left a chat subfolder in workspaces.json,
+        // `catalog`, `target`, and `chat_target` all leave it out / refuse it.
+        let registry_path = paths.workspace_registry();
+        let mut raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&registry_path).unwrap()).unwrap();
+        let canonical_chat = dunce::canonicalize(&chat_dir).unwrap();
+        raw["projects"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "id": "p-chat",
+                "name": "chat-6532",
+                "root": canonical_chat.display().to_string(),
+                "git": false,
+                "createdAt": chrono::Utc::now(),
+            }));
+        raw["workspaces"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "id": "w-chat",
+                "projectId": "p-chat",
+                "name": "chat-6532",
+                "path": canonical_chat.display().to_string(),
+                "kind": "local",
+                "managed": false,
+                "createdAt": chrono::Utc::now(),
+                "lastOpenedAt": chrono::Utc::now(),
+                "exists": true,
+                "chatHome": false,
+            }));
+        std::fs::write(&registry_path, serde_json::to_vec(&raw).unwrap()).unwrap();
+
+        let catalog = host.catalog().await.unwrap();
+        assert!(catalog.workspaces.is_empty(), "{catalog:?}");
+        for refused in [
+            host.target("w-chat".into()).await,
+            host.chat_target("w-chat".into(), true).await,
+            host.chat_target("w-chat".into(), false).await,
+        ] {
+            assert_eq!(refused.err().unwrap().to_string(), CHAT_HOME_STAYS);
+        }
         let _ = std::fs::remove_dir_all(root);
     }
 }

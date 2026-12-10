@@ -29,6 +29,16 @@ pub struct RemoteArgs {
     #[command(subcommand)]
     command: RemoteCommand,
 }
+impl RemoteArgs {
+    /// Whether this subcommand starts or serves a workspace connector and
+    /// therefore needs the current folder registered as a workspace.
+    pub(crate) fn needs_workspace(&self) -> bool {
+        matches!(
+            self.command,
+            RemoteCommand::Run { .. } | RemoteCommand::Enable { .. }
+        )
+    }
+}
 #[derive(Subcommand)]
 enum RemoteCommand {
     /// Connect this machine to Cloud. Keep running under a service supervisor for unattended use.

@@ -196,6 +196,251 @@ fn approvals_refused(flag: &str) -> String {
     )
 }
 
+/// Why registering an unregistered folder as a project is refused in a program
+/// that runs for an agent against the user's live registry.
+pub(crate) fn project_registration_refused(workspace: &Path) -> String {
+    format!(
+        "Only you can add a new project to Haarness, and this command runs for an agent (in its command, a hook or another program Haarness started), so '{}' was not registered. Open the folder yourself in Haarness, or pass an isolated --data-dir for a disposable run.",
+        workspace.display()
+    )
+}
+
+/// Whether this CLI invocation runs for an agent (a server launched as a
+/// detached background child is judged by its launcher).
+fn running_for_agent(command: Option<&Command>) -> bool {
+    if matches!(
+        command,
+        Some(Command::Serve(ServeArgs {
+            background_child: true,
+            ..
+        }))
+    ) {
+        haarness_core::process_tree::parent_for_agent()
+    } else {
+        haarness_core::process_tree::this_process_for_agent()
+    }
+}
+
+/// Whether `base_paths` targets the user's live workspace registry (either the
+/// default user data folder or the data folder of an ancestor Haarness server).
+pub(crate) fn targets_live_registry(base_paths: &Paths, from_parent: bool) -> bool {
+    if is_default_data_dir(&base_paths.data) {
+        return true;
+    }
+    #[cfg(unix)]
+    if haarness_core::process_tree::below_server_in_cache(&base_paths.cache, from_parent) {
+        return true;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = from_parent;
+        if base_paths.root.is_none() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether `data` resolves to the default user data folder (or its legacy
+/// platform folder before XDG adoption).
+fn is_default_data_dir(data: &Path) -> bool {
+    let canonical = dunce::canonicalize(data).unwrap_or_else(|_| data.to_path_buf());
+    let mut homes = Vec::new();
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        homes.push(home);
+    }
+    if let Some(dirs) = directories::BaseDirs::new() {
+        let home = dirs.home_dir().to_path_buf();
+        if !homes.contains(&home) {
+            homes.push(home);
+        }
+    }
+    for home in homes {
+        if let Ok(layout) = layout::Layout::resolve(&home, None, |key| {
+            std::env::var_os(key).map(PathBuf::from)
+        }) {
+            let default_data = dunce::canonicalize(&layout.data).unwrap_or(layout.data);
+            if default_data == canonical {
+                return true;
+            }
+        }
+        if let Ok(layout) = layout::Layout::resolve(&home, None, |_| None) {
+            let default_data = dunce::canonicalize(&layout.data).unwrap_or(layout.data);
+            if default_data == canonical {
+                return true;
+            }
+        }
+    }
+    if let Some(legacy) = directories::ProjectDirs::from("dev", "haarness", "haarness") {
+        let legacy_data = dunce::canonicalize(legacy.data_local_dir())
+            .unwrap_or_else(|_| legacy.data_local_dir().to_path_buf());
+        if legacy_data == canonical {
+            return true;
+        }
+    }
+    false
+}
+
+/// Register (or reuse an existing registration of) `workspace`, refusing any
+/// new registration into the live registry when running for an agent, and
+/// refusing any folder inside a chat home.
+pub(crate) fn register_workspace(
+    base_paths: &Paths,
+    workspace: &Path,
+    chat_home_flag: bool,
+    for_agent: bool,
+    from_parent: bool,
+) -> Result<haarness_protocol::WorkspaceInfo> {
+    let workspace_manager = base_paths.workspace_manager()?;
+    let existing = workspace_manager.find_by_path(workspace)?;
+    if existing.is_none() && for_agent && targets_live_registry(base_paths, from_parent) {
+        if workspace_manager.is_inside_chat_home(workspace)? {
+            // Let register_local produce the specific chat-home message.
+            return workspace_manager
+                .register_local(workspace)
+                .map_err(anyhow::Error::new);
+        }
+        anyhow::bail!("{}", project_registration_refused(workspace));
+    }
+    if let Some(existing) = existing
+        && for_agent
+        && (!chat_home_flag || existing.chat_home)
+    {
+        return Ok(existing);
+    }
+    if chat_home_flag {
+        workspace_manager.register_chat_home(workspace)
+    } else {
+        workspace_manager.register_local(workspace)
+    }
+    .map_err(anyhow::Error::new)
+}
+
+/// How a CLI command uses the workspace registry for `--workspace` (default: cwd).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WorkspaceNeed {
+    /// Never registers `--workspace` and runs with unscoped `base_paths`.
+    None,
+    /// Uses an existing registration if `--workspace` is already registered,
+    /// without registering an unknown directory.
+    ExistingOnly,
+    /// Registers (or reuses) `--workspace` and scopes `paths` to it.
+    Register,
+}
+
+fn workspace_need(command: Option<&Command>) -> WorkspaceNeed {
+    match command {
+        Some(Command::Tui(args)) => {
+            if args.connect.is_some() {
+                WorkspaceNeed::None
+            } else {
+                WorkspaceNeed::Register
+            }
+        }
+        Some(Command::Run(args)) => {
+            if args.attach.is_some() {
+                WorkspaceNeed::None
+            } else {
+                WorkspaceNeed::Register
+            }
+        }
+        Some(Command::Serve(args)) => {
+            if args.stop {
+                WorkspaceNeed::ExistingOnly
+            } else {
+                WorkspaceNeed::Register
+            }
+        }
+        Some(Command::Remote(args)) => {
+            if args.needs_workspace() {
+                WorkspaceNeed::Register
+            } else {
+                WorkspaceNeed::None
+            }
+        }
+        Some(
+            Command::Mcp {
+                command: McpCommand::Secret { .. } | McpCommand::Get { .. },
+            }
+            | Command::Workflow {
+                command: WorkflowCommand::List | WorkflowCommand::Source { .. },
+            }
+            | Command::Attach(_)
+            | Command::Auth { .. }
+            | Command::Providers { .. }
+            | Command::Provider { .. }
+            | Command::Agents { .. }
+            | Command::AgentManage { .. }
+            | Command::Prompt { .. }
+            | Command::PromptFiles { .. }
+            | Command::SkillManage { .. }
+            | Command::Extension(_)
+            | Command::Marketplace(_)
+            | Command::Capability { .. }
+            | Command::Plugin { .. }
+            | Command::Schedule { .. }
+            | Command::Models { .. }
+            | Command::Doctor
+            | Command::Upgrade(_)
+            | Command::Desktop
+            | Command::Login(_)
+            | Command::Logout
+            | Command::Account(_)
+            | Command::Cloud(_)
+            | Command::Profile(_)
+            | Command::Stats(_)
+            | Command::Insights(_)
+            | Command::Telemetry(_)
+            | Command::Logs { .. }
+            | Command::Browser(_)
+            | Command::Mac(_),
+        ) => WorkspaceNeed::None,
+        None
+        | Some(
+            Command::Acp(_)
+            | Command::Mcp { .. }
+            | Command::Sessions {
+                command: SessionCommand::Import { .. },
+            }
+            | Command::Workspace {
+                command: WorkspaceCommand::Create { .. },
+            }
+            | Command::Workflow {
+                command: WorkflowCommand::Run { .. },
+            },
+        ) => WorkspaceNeed::Register,
+        Some(
+            Command::Sessions { .. }
+            | Command::Btw { .. }
+            | Command::Workspace { .. }
+            | Command::Workflow {
+                command:
+                    WorkflowCommand::Runs { .. }
+                    | WorkflowCommand::Inspect { .. }
+                    | WorkflowCommand::Cancel { .. }
+                    | WorkflowCommand::Pause { .. }
+                    | WorkflowCommand::Resume { .. }
+                    | WorkflowCommand::Delete { .. },
+            },
+        ) => WorkspaceNeed::ExistingOnly,
+    }
+}
+
+fn build_workflow_catalog(paths: &Paths, workspace: &Path, trust: bool) -> WorkflowCatalog {
+    let plugin_roots = plugins::all_enabled_roots(&paths.data, paths.config_dir(), workspace, trust);
+    let mut workflow_catalog =
+        WorkflowCatalog::for_workspace_with_config_dir(workspace, Some(paths.config_dir()))
+            .with_project_config(trust);
+    for root in &plugin_roots {
+        let fallback = root
+            .file_name()
+            .and_then(|value| value.to_str())
+            .unwrap_or("plugin");
+        workflow_catalog = workflow_catalog.with_plugin_mount(root, fallback);
+    }
+    workflow_catalog
+}
+
 impl Cli {
     /// The flag that lets this command's agents do more without asking:
     /// `--yolo`, `--auto`, or `--approvals` auto or yolo.
@@ -1531,18 +1776,9 @@ async fn cli_main() -> Result<()> {
     // a program that runs for an agent (a terminal a person opened in Haarness
     // is theirs). A server a launcher leaves running in the background is
     // judged by that launcher, which was judged itself.
+    let for_agent = running_for_agent(cli.command.as_ref());
     if let Some(flag) = cli.raised_approvals()
-        && if matches!(
-            &cli.command,
-            Some(Command::Serve(ServeArgs {
-                background_child: true,
-                ..
-            }))
-        ) {
-            haarness_core::process_tree::parent_for_agent()
-        } else {
-            haarness_core::process_tree::this_process_for_agent()
-        }
+        && for_agent
     {
         anyhow::bail!(approvals_refused(flag));
     }
@@ -1697,16 +1933,52 @@ async fn cli_main() -> Result<()> {
     // Before this run registers its project: one first opened now must not
     // count among those that used a key saved before (see key_addresses).
     key_addresses::note_first_run(&base_paths);
+    let background_child = matches!(
+        &cli.command,
+        Some(Command::Serve(ServeArgs {
+            background_child: true,
+            ..
+        }))
+    );
+    let need = workspace_need(cli.command.as_ref());
     let workspace_manager = base_paths.workspace_manager()?;
-    let current_workspace = if cli.chat_home {
-        workspace_manager.register_chat_home(&workspace)
-    } else {
-        workspace_manager.register_local(&workspace)
-    }
-    .map_err(anyhow::Error::new)?;
+    let (paths, chat_home) = match need {
+        WorkspaceNeed::Register => {
+            let current_workspace = register_workspace(
+                &base_paths,
+                &workspace,
+                cli.chat_home,
+                for_agent,
+                background_child,
+            )?;
+            let chat_home = current_workspace.chat_home;
+            // The pre-workspace database belongs to the first project, never to the
+            // chat home.
+            let migrate_legacy = !chat_home && workspace_manager.registered_count()? == 1;
+            let paths = base_paths.scoped(&current_workspace.id, migrate_legacy)?;
+            (paths, chat_home)
+        }
+        WorkspaceNeed::ExistingOnly => {
+            let existing = workspace_manager.find_by_path(&workspace)?;
+            let chat_home = cli.chat_home
+                || existing.as_ref().is_some_and(|w| w.chat_home)
+                || workspace_manager.is_inside_chat_home(&workspace)?;
+            let paths = match existing {
+                Some(existing) => base_paths.scoped(&existing.id, false)?,
+                None => base_paths.clone(),
+            };
+            (paths, chat_home)
+        }
+        WorkspaceNeed::None => {
+            let existing = workspace_manager.find_by_path(&workspace)?;
+            let chat_home = cli.chat_home
+                || existing.as_ref().is_some_and(|w| w.chat_home)
+                || workspace_manager.is_inside_chat_home(&workspace)?;
+            (base_paths.clone(), chat_home)
+        }
+    };
     // The chat home (named so once, it stays one) holds chats without a
     // project: no project's configuration applies there.
-    let chat_home = current_workspace.chat_home;
     let disable_project_config = cli.disable_project_config || chat_home;
     let project_config = !disable_project_config;
     let project_config_override = if disable_project_config {
@@ -1714,10 +1986,6 @@ async fn cli_main() -> Result<()> {
     } else {
         cli.trust_project.then_some(true)
     };
-    // The pre-workspace database belongs to the first project, never to the
-    // chat home.
-    let migrate_legacy = !chat_home && workspace_manager.registered_count()? == 1;
-    let paths = base_paths.scoped(&current_workspace.id, migrate_legacy)?;
     let command_span = if long_running {
         tracing::Span::none()
     } else {
@@ -1725,7 +1993,7 @@ async fn cli_main() -> Result<()> {
             "haarness.command",
             "otel.name" = format!("haarness {command_name}"),
             "haarness.command.name" = command_name,
-            "haarness.workspace.id" = %current_workspace.id,
+            "haarness.workspace.id" = paths.workspace_id.as_deref().unwrap_or(""),
         )
     };
     // Boxed: every command's future lives in this one, which is too large for the stack.
@@ -1740,7 +2008,16 @@ async fn cli_main() -> Result<()> {
         let approvals = cli.approval_launch();
         match cli.command {
         Some(Command::Remote(args)) => remote_cloud::run(&paths, &workspace, project_config, args).await,
-        Some(Command::Desktop) => desktop::run(&paths, &workspace, project_config).await,
+        Some(Command::Desktop) => {
+            desktop::run(
+                &base_paths,
+                &workspace,
+                cli.chat_home,
+                cli.disable_project_config,
+                for_agent,
+            )
+            .await
+        }
         Some(Command::Login(_) | Command::Logout | Command::Account(_) | Command::Cloud(_)) => unreachable!("account command handled before project setup"),
         Some(Command::Stats(_) | Command::Insights(_) | Command::Profile(_) | Command::Telemetry(_) | Command::Browser(_) | Command::Mac(_)) => unreachable!("standalone commands dispatched before runtime setup"),
         None => {
@@ -1852,7 +2129,7 @@ async fn cli_main() -> Result<()> {
         Some(Command::Workspace { command }) => {
             workspace_command(
                 &paths,
-                &current_workspace.id,
+                paths.workspace_id.as_deref(),
                 project_config,
                 approvals,
                 cli.thread,
@@ -3324,6 +3601,9 @@ async fn btw_command(
     question: String,
     json_output: bool,
 ) -> Result<()> {
+    if paths.workspace_id.is_none() {
+        anyhow::bail!("chat {thread_id} not found in {}", workspace.display());
+    }
     let discovery = ensure_workspace_server(paths, workspace, trust).await?;
     let client = haarness_tui::api::ApiClient::new(&discovery.url, &discovery.token)?;
     let response = client.btw(thread_id, question, Vec::new()).await?;
@@ -3341,6 +3621,24 @@ async fn session_command(
     trust: bool,
     command: SessionCommand,
 ) -> Result<()> {
+    if paths.workspace_id.is_none() {
+        match command {
+            SessionCommand::List { json, .. } => {
+                if json {
+                    println!("[]");
+                } else {
+                    println!("No chats in this folder yet.");
+                }
+                return Ok(());
+            }
+            SessionCommand::Import { .. } => {
+                anyhow::bail!("current workspace is not registered");
+            }
+            _ => {
+                anyhow::bail!("No chats in this folder yet.");
+            }
+        }
+    }
     let discovery = ensure_workspace_server(paths, workspace, trust).await?;
     let client = haarness_tui::api::ApiClient::new(&discovery.url, &discovery.token)?;
     match command {
@@ -3520,7 +3818,7 @@ async fn session_command(
 #[allow(clippy::too_many_arguments)]
 async fn workspace_command(
     paths: &Paths,
-    current_workspace_id: &str,
+    current_workspace_id: Option<&str>,
     trust: bool,
     approvals: haarness_tui::ApprovalLaunch,
     thread: Option<Uuid>,
@@ -3530,7 +3828,7 @@ async fn workspace_command(
     let manager = paths.workspace_manager()?;
     match command {
         WorkspaceCommand::List { json } => {
-            let response = manager.list(Some(current_workspace_id))?;
+            let response = manager.list(current_workspace_id)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&response)?);
                 return Ok(());
@@ -3550,7 +3848,7 @@ async fn workspace_command(
                 {
                     println!(
                         "  {}\t{}\t{}\t{}{}{}",
-                        if workspace.id == current_workspace_id {
+                        if current_workspace_id == Some(workspace.id.as_str()) {
                             "*"
                         } else {
                             " "
@@ -3573,6 +3871,8 @@ async fn workspace_command(
             branch,
             path,
         } => {
+            let current_workspace_id =
+                current_workspace_id.context("current workspace is not registered")?;
             let response = manager.create_worktree(
                 current_workspace_id,
                 &WorkspaceCreateRequest {
@@ -3688,15 +3988,11 @@ async fn workflow_command(
             "--yolo approves a workflow's requests only while `haarness workflow run` waits for it; leave out --detach, or allow its tools with permission rules"
         );
     }
-    // Workflow mutations belong to the durable server too. In particular,
-    // `workflow run --detach` must not be a task spawned inside a process that
-    // exits immediately afterwards.
-    let discovery = ensure_workspace_server(paths, workspace, trust).await?;
-    let client = haarness_tui::api::ApiClient::new(&discovery.url, &discovery.token)?;
-
-    match command {
+    // Read-only workflow discovery reads the filesystem directly without
+    // registering the folder as a project or starting a background daemon.
+    match &command {
         WorkflowCommand::List => {
-            let catalog = client.workflows().await?;
+            let catalog = build_workflow_catalog(paths, workspace, trust).list();
             if catalog.workflows.is_empty() {
                 println!(
                     "No workflows. Save one in .haarness/workflows/ in this project, for example .haarness/workflows/audit.ts."
@@ -3716,9 +4012,52 @@ async fn workflow_command(
             for invalid in catalog.invalid {
                 eprintln!("invalid workflow {}: {}", invalid.path, invalid.error);
             }
+            return Ok(());
         }
         WorkflowCommand::Source { name } => {
-            print!("{}", client.workflow_source(&name).await?.source);
+            let source = build_workflow_catalog(paths, workspace, trust)
+                .read_source(name)
+                .map_err(|error| match error {
+                    haarness_workflow_catalog::CatalogError::NotFound(invocation) => {
+                        anyhow::anyhow!("workflow not found: {invocation}")
+                    }
+                    haarness_workflow_catalog::CatalogError::Read { path, message } => {
+                        anyhow::anyhow!("cannot read workflow {path}: {message}")
+                    }
+                })?;
+            print!("{}", source.source);
+            return Ok(());
+        }
+        _ => {}
+    }
+    if paths.workspace_id.is_none() {
+        match command {
+            WorkflowCommand::Runs { .. } => {
+                println!("No workflow runs yet. Start one with `haarness workflow run <name>`.");
+                return Ok(());
+            }
+            WorkflowCommand::Inspect { run_id, .. }
+            | WorkflowCommand::Cancel { run_id, .. }
+            | WorkflowCommand::Pause { run_id, .. }
+            | WorkflowCommand::Resume { run_id, .. }
+            | WorkflowCommand::Delete { run_id } => {
+                anyhow::bail!("workflow run {run_id} not found");
+            }
+            WorkflowCommand::Run { .. } => {
+                anyhow::bail!("current workspace is not registered");
+            }
+            WorkflowCommand::List | WorkflowCommand::Source { .. } => unreachable!(),
+        }
+    }
+    // Workflow mutations belong to the durable server too. In particular,
+    // `workflow run --detach` must not be a task spawned inside a process that
+    // exits immediately afterwards.
+    let discovery = ensure_workspace_server(paths, workspace, trust).await?;
+    let client = haarness_tui::api::ApiClient::new(&discovery.url, &discovery.token)?;
+
+    match command {
+        WorkflowCommand::List | WorkflowCommand::Source { .. } => {
+            unreachable!("handled before the server starts")
         }
         WorkflowCommand::Runs { limit } => {
             let runs = client.workflow_runs(limit.clamp(1, 500)).await?;
@@ -4191,9 +4530,22 @@ async fn execute_schedule(
     let mut thread_id = None;
     let mut turn_id = None;
     let result = async {
-        let discovery =
-            ensure_workspace_server(paths, &schedule.workspace, schedule.trust_project && trust)
-                .await?;
+        // Resolve the schedule's configured workspace only after confirming
+        // the schedule exists, so an invalid trigger never registers a folder.
+        let schedule_workspace = dunce::canonicalize(&schedule.workspace)
+            .unwrap_or_else(|_| schedule.workspace.clone());
+        let workspace_manager = paths.workspace_manager()?;
+        let registered = workspace_manager
+            .register_local(&schedule_workspace)
+            .map_err(anyhow::Error::new)?;
+        let migrate_legacy = !registered.chat_home && workspace_manager.registered_count()? == 1;
+        let scoped = paths.scoped(&registered.id, migrate_legacy)?;
+        let discovery = ensure_workspace_server(
+            &scoped,
+            &schedule_workspace,
+            schedule.trust_project && trust && !registered.chat_home,
+        )
+        .await?;
         let client = haarness_tui::api::ApiClient::new(&discovery.url, &discovery.token)?;
         let (provider, model) = schedule
             .model
@@ -5738,6 +6090,10 @@ async fn serve_command(
     args: ServeArgs,
 ) -> Result<()> {
     if args.stop {
+        if paths.workspace_id.is_none() {
+            println!("No Haarness server is running for {}.", workspace.display());
+            return Ok(());
+        }
         stop_workspace_server(paths, &workspace).await?;
         return Ok(());
     }
@@ -9168,7 +9524,9 @@ fn compose_runtime_sources(
         );
     }
 
-    let mut workflow_catalog = WorkflowCatalog::for_workspace(workspace).with_project_config(trust);
+    let mut workflow_catalog =
+        WorkflowCatalog::for_workspace_with_config_dir(workspace, Some(paths.config_dir()))
+            .with_project_config(trust);
     for root in &plugin_roots {
         let fallback = root
             .file_name()
@@ -10792,6 +11150,28 @@ async fn mcp_command(
     if let McpCommand::Secret { command } = command {
         return mcp_secret_command(command).await;
     }
+    // Inspecting one saved MCP entry reads only config files, never a server.
+    if let McpCommand::Get {
+        name,
+        project,
+        show_secrets,
+    } = command
+    {
+        let (target, entry) = mcp_entry_or_system(paths, workspace, project, &name)?;
+        let config = mcp_config_for_display(&entry, show_secrets)?;
+        let from_system =
+            system_mcp_entry(workspace, &name).is_some_and(|(path, _)| path == target);
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "name": name,
+                "scope": if from_system { "system" } else if project { "project" } else { "global" },
+                "file": target,
+                "config": config,
+            }))?
+        );
+        return Ok(());
+    }
     let discovery = ensure_workspace_server(paths, workspace, trust).await?;
     let client = haarness_tui::api::ApiClient::new(&discovery.url, &discovery.token)?;
     match command {
@@ -10941,24 +11321,8 @@ async fn mcp_command(
                 server.name, server.status
             );
         }
-        McpCommand::Get {
-            name,
-            project,
-            show_secrets,
-        } => {
-            let (target, entry) = mcp_entry_or_system(paths, workspace, project, &name)?;
-            let config = mcp_config_for_display(&entry, show_secrets)?;
-            let from_system =
-                system_mcp_entry(workspace, &name).is_some_and(|(path, _)| path == target);
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&json!({
-                    "name": name,
-                    "scope": if from_system { "system" } else if project { "project" } else { "global" },
-                    "file": target,
-                    "config": config,
-                }))?
-            );
+        McpCommand::Get { .. } | McpCommand::Secret { .. } => {
+            unreachable!("handled before the server starts")
         }
         McpCommand::Add {
             name,
@@ -11074,7 +11438,6 @@ async fn mcp_command(
             let server = client.configure_mcp(&name, &entry).await?;
             println!("{}: {}", server.name, server.status);
         }
-        McpCommand::Secret { .. } => unreachable!("handled before the server starts"),
         McpCommand::Remove { name, project } => {
             refuse_base_mcp_removal(paths, workspace, &name, project)?;
             let target = mcp_entry_target(paths, workspace, project, &name);
