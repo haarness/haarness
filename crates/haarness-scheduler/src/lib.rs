@@ -623,7 +623,10 @@ impl Scheduler {
         guard: RunGuard,
     ) -> Result<ScheduleRun> {
         let completed = (|| -> Result<Option<Schedule>> {
-            if !matches!(schedule.trigger, Trigger::Once { .. }) {
+            // A manual test run leaves a one-time schedule armed for its
+            // scheduled time; only an actual scheduled firing disables it.
+            if run.source == RunSource::Manual || !matches!(schedule.trigger, Trigger::Once { .. })
+            {
                 return Ok(None);
             }
             let Some(mut current) = self.find(&schedule.id.to_string())? else {
@@ -2537,6 +2540,42 @@ mod tests {
                 },
             )
             .unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn manual_run_of_one_time_schedule_keeps_it_enabled() {
+        let (root, scheduler) = fixture(Backend::Launchd);
+        let schedule = create(
+            &scheduler,
+            &root,
+            Trigger::Once {
+                at: Utc::now() + chrono::Duration::hours(2),
+            },
+        );
+        let manual_run = ScheduleRun {
+            id: Uuid::now_v7(),
+            schedule_id: schedule.id,
+            status: RunStatus::Success,
+            source: RunSource::Manual,
+            started_at: Utc::now(),
+            finished_at: Utc::now(),
+            thread_id: Some(Uuid::now_v7()),
+            turn_id: None,
+            response: Some("manual test".into()),
+            error: None,
+            note: None,
+        };
+        let finished = scheduler
+            .finish(
+                &schedule,
+                manual_run,
+                scheduler.acquire(&schedule).unwrap().unwrap(),
+            )
+            .unwrap();
+        assert_eq!(finished.status, RunStatus::Success);
+        // Manual test run must leave the future one-time schedule armed.
+        assert!(scheduler.require(&schedule.id.to_string()).unwrap().enabled);
         fs::remove_dir_all(root).unwrap();
     }
 }

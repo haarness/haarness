@@ -205,16 +205,24 @@ pub(crate) fn project_registration_refused(workspace: &Path) -> String {
     )
 }
 
-/// Whether this CLI invocation runs for an agent (a server launched as a
-/// detached background child is judged by its launcher).
-fn running_for_agent(command: Option<&Command>) -> bool {
-    if matches!(
-        command,
+/// Whether this CLI invocation is a detached background child launched by
+/// another Haarness command (`serve --daemon`, `remote enable`, or Desktop's
+/// host-access launcher), whose origin is judged by its launcher.
+fn is_background_child(command: Option<&Command>) -> bool {
+    match command {
         Some(Command::Serve(ServeArgs {
             background_child: true,
             ..
-        }))
-    ) {
+        })) => true,
+        Some(Command::Remote(args)) => args.is_background_child(),
+        _ => false,
+    }
+}
+
+/// Whether this CLI invocation runs for an agent (a server or connector
+/// launched as a detached background child is judged by its launcher).
+fn running_for_agent(command: Option<&Command>) -> bool {
+    if is_background_child(command) {
         haarness_core::process_tree::parent_for_agent()
     } else {
         haarness_core::process_tree::this_process_for_agent()
@@ -1821,9 +1829,18 @@ async fn cli_main() -> Result<()> {
         }
     }
     // Analytics must not register workspaces, migrate databases, start daemons or load credentials.
+    let background_child = is_background_child(cli.command.as_ref());
+    let live_agent = for_agent && targets_live_registry(&base_paths, background_child);
     match &cli.command {
         Some(Command::Login(args)) => return account::login(args).await,
-        Some(Command::Logout) => return account::logout(&base_paths).await,
+        Some(Command::Logout) => {
+            if live_agent {
+                anyhow::bail!(
+                    "Only you can sign out of Haarness; this command runs for an agent. Run it yourself."
+                );
+            }
+            return account::logout(&base_paths).await;
+        }
         Some(Command::Account(args)) => {
             return account::account(args, &base_paths).await;
         }
@@ -1864,6 +1881,11 @@ async fn cli_main() -> Result<()> {
             };
         }
         Some(Command::Browser(args)) => {
+            if live_agent && args.mutates_real_browsers() {
+                anyhow::bail!(
+                    "Only you can set up or remove Chrome integration for Haarness; this command runs for an agent. Run it yourself."
+                );
+            }
             return browser::run(
                 &base_paths.data,
                 &base_paths.cache,
@@ -1874,6 +1896,24 @@ async fn cli_main() -> Result<()> {
         }
         Some(Command::Mac(args)) => {
             return computer_cli::run(&computer_use(&base_paths), args).await;
+        }
+        Some(Command::Remote(args)) if live_agent && args.mutates_access() => {
+            anyhow::bail!(
+                "Only you can turn Remote Control on or off or change remote hosts on this computer; this command runs for an agent. Run it yourself."
+            );
+        }
+        Some(Command::Auth { command })
+            if live_agent
+                && matches!(
+                    command,
+                    AuthCommand::Set { .. }
+                        | AuthCommand::Login { .. }
+                        | AuthCommand::Logout { .. }
+                ) =>
+        {
+            anyhow::bail!(
+                "Only you can store or remove provider credentials; this command runs for an agent. Run it yourself."
+            );
         }
         _ => {}
     }
@@ -1933,13 +1973,6 @@ async fn cli_main() -> Result<()> {
     // Before this run registers its project: one first opened now must not
     // count among those that used a key saved before (see key_addresses).
     key_addresses::note_first_run(&base_paths);
-    let background_child = matches!(
-        &cli.command,
-        Some(Command::Serve(ServeArgs {
-            background_child: true,
-            ..
-        }))
-    );
     let need = workspace_need(cli.command.as_ref());
     let workspace_manager = base_paths.workspace_manager()?;
     let (paths, chat_home) = match need {

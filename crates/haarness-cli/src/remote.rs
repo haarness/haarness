@@ -33,7 +33,7 @@ impl WorkspaceHost for Host {
             let hidden = hidden_projects(&paths)?;
             catalog
                 .workspaces
-                .retain(|workspace| !hidden.contains(&workspace.id));
+                .retain(|workspace| !hidden.contains(&workspace.id) && workspace.exists);
             catalog.projects.retain(|project| {
                 catalog
                     .workspaces
@@ -80,7 +80,8 @@ impl WorkspaceHost for Host {
                 path.is_absolute(),
                 "Use an absolute path on the remote server"
             );
-            Ok::<_, anyhow::Error>(paths.workspace_manager()?.register_local(&path)?)
+            let canonical = check_openable_folder(&path)?;
+            Ok::<_, anyhow::Error>(paths.workspace_manager()?.register_local(&canonical)?)
         })
         .await??;
         ensure!(!workspace.chat_home, CHAT_HOME_STAYS);
@@ -151,6 +152,37 @@ impl Host {
             token: discovery.token,
         })
     }
+}
+
+/// Verify that `path` exists, is a folder, and can actually be read before
+/// registering it for remote access. On macOS, protected folders such as
+/// `~/Documents`, `~/Desktop`, or `~/Downloads` can appear in `stat` while
+/// rejecting `read_dir` with `PermissionDenied` until granted Files & Folders
+/// access in System Settings.
+fn check_openable_folder(path: &Path) -> Result<PathBuf> {
+    let denied = |error: std::io::Error| -> anyhow::Error {
+        match error.kind() {
+            std::io::ErrorKind::NotFound => {
+                anyhow::anyhow!("No such folder on this computer: {}", path.display())
+            }
+            std::io::ErrorKind::PermissionDenied => {
+                if cfg!(target_os = "macos") {
+                    anyhow::anyhow!(
+                        "Haarness does not have macOS permission to read {}. Allow access in System Settings -> Privacy & Security -> Files and Folders, then try again.",
+                        path.display()
+                    )
+                } else {
+                    anyhow::anyhow!("Permission denied reading {}", path.display())
+                }
+            }
+            _ => anyhow::anyhow!("Cannot open {}: {error}", path.display()),
+        }
+    };
+    let metadata = std::fs::metadata(path).map_err(denied)?;
+    ensure!(metadata.is_dir(), "Not a folder: {}", path.display());
+    let canonical = dunce::canonicalize(path).map_err(denied)?;
+    std::fs::read_dir(&canonical).map_err(denied)?;
+    Ok(canonical)
 }
 
 fn list_directories(
@@ -242,7 +274,7 @@ pub(crate) fn hidden_projects(paths: &Paths) -> Result<std::collections::HashSet
         Err(error) => Err(error.into()),
     }
 }
-fn set_visible(paths: &Paths, id: &str, visible: bool) -> Result<()> {
+pub(crate) fn set_visible(paths: &Paths, id: &str, visible: bool) -> Result<()> {
     std::fs::create_dir_all(paths.config_dir())?;
     let lock = std::fs::OpenOptions::new()
         .create(true)
@@ -394,6 +426,67 @@ mod tests {
         ] {
             assert_eq!(refused.err().unwrap().to_string(), CHAT_HOME_STAYS);
         }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn host_catalog_omits_deleted_directories_and_open_checks_readability() {
+        let root = std::env::temp_dir().join(format!(
+            "haarness-remote-missing-open-{}",
+            uuid::Uuid::now_v7()
+        ));
+        let keep = root.join("keep");
+        let gone = root.join("gone");
+        std::fs::create_dir_all(&keep).unwrap();
+        std::fs::create_dir_all(&gone).unwrap();
+        let paths = crate::Paths::new(Some(&root.join("data"))).unwrap();
+        let manager = paths.workspace_manager().unwrap();
+        let keep_ws = manager.register_local(&keep).unwrap();
+        let gone_ws = manager.register_local(&gone).unwrap();
+        std::fs::remove_dir_all(&gone).unwrap();
+
+        let host = Host {
+            paths: paths.clone(),
+            workspace: std::path::PathBuf::from(&keep_ws.path),
+            url: "http://127.0.0.1:1".into(),
+            token: "tok".into(),
+            trust: false,
+            locks: tokio::sync::Mutex::default(),
+        };
+
+        // Deleted folder is omitted from the remote catalog automatically.
+        let catalog = host.catalog().await.unwrap();
+        assert_eq!(catalog.workspaces.len(), 1);
+        assert_eq!(catalog.workspaces[0].id, keep_ws.id);
+        assert!(!catalog.workspaces.iter().any(|w| w.id == gone_ws.id));
+
+        // Opening a missing folder fails clearly without registering it.
+        let missing = root.join("never-existed");
+        let err = host
+            .open(missing.display().to_string())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("No such folder"), "{err}");
+        assert!(manager.find_by_path(&missing).unwrap().is_none());
+
+        // On Unix (when non-root), opening an unreadable folder fails before registration.
+        #[cfg(unix)]
+        if std::env::var_os("USER").as_deref() != Some(std::ffi::OsStr::new("root")) {
+            use std::os::unix::fs::PermissionsExt as _;
+            let locked = root.join("locked");
+            std::fs::create_dir_all(&locked).unwrap();
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let result = host.open(locked.display().to_string()).await;
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let err = result.unwrap_err().to_string();
+            assert!(
+                err.contains("permission") || err.contains("Permission denied"),
+                "{err}"
+            );
+            assert!(manager.find_by_path(&locked).unwrap().is_none());
+        }
+
         let _ = std::fs::remove_dir_all(root);
     }
 }

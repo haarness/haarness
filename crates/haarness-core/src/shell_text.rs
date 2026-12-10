@@ -183,6 +183,27 @@ pub fn place_placeholders(
                 previous = Some('#');
                 continue;
             }
+            // `$$` is the shell's own PID parameter. When immediately followed
+            // by a single quote (even across `\\\n` continuations), zsh parses
+            // the quote like ANSI-C `$'...'` while sh/bash parse a plain single
+            // quote, so stop rewriting placeholders from here on rather than
+            // emitting syntax that diverges across shells.
+            if rest.starts_with("$$") {
+                let mut after = &rest[2..];
+                while let Some(stripped) = after.strip_prefix("\\\n") {
+                    after = stripped;
+                }
+                if after.starts_with('\'') {
+                    out.push_str(rest);
+                    break;
+                }
+                out.push_str("$$");
+                rest = &rest[2..];
+                previous = Some('$');
+                statement_start = false;
+                called = false;
+                continue;
+            }
             // `$'…'` closes only at an unescaped quote and expands nothing.
             if rest.starts_with("$'") {
                 let mut characters = rest.char_indices().skip(2);
@@ -507,6 +528,13 @@ mod tests {
             ("printf $'it\\'s' ${DIR}", "printf $'it\\'s' ${DIR}"),
             ("echo ${#DIR} ${DIR}", "echo ${#DIR} ${DIR}"),
             ("printf $'\\é' '${DIR}'", "printf $'\\é' ''\"${DIR}\"''"),
+            // `$$` followed directly by a single quote (with or without `\\\n`
+            // continuations) is ambiguous across sh/bash vs zsh, so placeholders
+            // stay untouched there; a space after `$$` expands normally.
+            ("echo $$'${DIR}'", "echo $$'${DIR}'"),
+            ("echo $$\\\n'${DIR}'", "echo $$\\\n'${DIR}'"),
+            ("echo $$'a\\'${DIR}'", "echo $$'a\\'${DIR}'"),
+            ("echo $$ '${DIR}'", "echo $$ ''\"${DIR}\"''"),
         ] {
             assert_eq!(expanded(command), shown, "{command}");
         }

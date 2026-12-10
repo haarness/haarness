@@ -56,14 +56,18 @@ pub(crate) fn claude_schema_issues(schema: &Value) -> Vec<String> {
     issues
 }
 
-/// Drop the tools Claude would reject when `model` is a Claude model.
+/// Drop the tools Claude would reject when `model` is a Claude model, and
+/// rewrite draft-07 tuple schemas (`items: [...]` + `additionalItems`) into
+/// JSON Schema draft 2020-12 (`prefixItems` + `items`) that Claude accepts.
 pub(crate) fn retain_claude_compatible(model: &str, tools: &mut Vec<ToolDefinition>) {
     if !claude_model(model) {
         return;
     }
-    tools.retain(|tool| {
+    tools.retain_mut(|tool| {
         let issues = claude_schema_issues(&tool.input_schema);
         if issues.is_empty() {
+            let schema = std::mem::take(&mut tool.input_schema);
+            tool.input_schema = claude_tuples(schema);
             return true;
         }
         if first_warning(&tool.name) {
@@ -78,7 +82,14 @@ pub(crate) fn retain_claude_compatible(model: &str, tools: &mut Vec<ToolDefiniti
 }
 
 /// Keywords whose values are data rather than schemas: never rewritten.
-const SCHEMA_DATA: [&str; 5] = ["const", "default", "enum", "examples", "dependentRequired"];
+const SCHEMA_DATA: [&str; 6] = [
+    "const",
+    "default",
+    "enum",
+    "example",
+    "examples",
+    "dependentRequired",
+];
 
 /// Keywords whose values map names to schemas.
 const SCHEMA_MAPS: [&str; 6] = [
@@ -89,6 +100,48 @@ const SCHEMA_MAPS: [&str; 6] = [
     "dependentSchemas",
     "dependencies",
 ];
+
+/// Rewrite draft-07 array tuple schemas (`items: [...]` + `additionalItems`)
+/// into draft 2020-12 (`prefixItems` + `items`) at every depth so Claude accepts
+/// tool schemas published by draft-07 MCP servers. Literal data fields and
+/// property-name maps keep their keys untouched.
+pub(crate) fn claude_tuples(value: Value) -> Value {
+    match value {
+        Value::Array(items) => Value::Array(items.into_iter().map(claude_tuples).collect()),
+        Value::Object(mut object) => {
+            let is_tuple = object.get("items").is_some_and(Value::is_array);
+            if is_tuple {
+                let items = object.remove("items").unwrap_or_default();
+                if !object.contains_key("prefixItems") {
+                    object.insert("prefixItems".into(), items);
+                }
+                if let Some(rest) = object.remove("additionalItems") {
+                    object.insert("items".into(), rest);
+                }
+            } else {
+                // Outside a draft-07 tuple, `additionalItems` has no effect in
+                // draft-07 and fails draft 2020-12 validation.
+                object.remove("additionalItems");
+            }
+            for (key, child) in &mut object {
+                if SCHEMA_DATA.contains(&key.as_str()) {
+                    continue;
+                }
+                if SCHEMA_MAPS.contains(&key.as_str()) {
+                    if let Value::Object(map) = child {
+                        for entry in map.values_mut() {
+                            *entry = claude_tuples(std::mem::take(entry));
+                        }
+                    }
+                    continue;
+                }
+                *child = claude_tuples(std::mem::take(child));
+            }
+            Value::Object(object)
+        }
+        other => other,
+    }
+}
 
 /// `schema` in the shape Gemini's function declarations take. Gemini reads
 /// standard JSON Schema, but answers the whole request with a 400 over a few
@@ -561,5 +614,59 @@ mod tests {
         }];
         retain_claude_compatible("claude-test", &mut tools);
         assert!(tools.is_empty());
+    }
+
+    #[test]
+    fn claude_rewrites_draft07_tuple_items_to_2020_12_while_keeping_literal_data() {
+        let mut tools = vec![ToolDefinition {
+            name: "mcp__tuples__run".into(),
+            description: String::new(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "coords": {
+                        "type": "array",
+                        "items": [{"type": "number"}, {"type": "number"}],
+                        "additionalItems": false
+                    },
+                    "plain": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "additionalItems": false
+                    },
+                    "items": {
+                        "type": "array",
+                        "items": [{"type": "string"}],
+                        "default": {"items": [1, 2], "additionalItems": true}
+                    }
+                },
+                "required": ["coords"]
+            }),
+        }];
+        retain_claude_compatible("claude-sonnet-4-6", &mut tools);
+        assert_eq!(tools.len(), 1);
+        assert_eq!(
+            tools[0].input_schema,
+            json!({
+                "type": "object",
+                "properties": {
+                    "coords": {
+                        "type": "array",
+                        "prefixItems": [{"type": "number"}, {"type": "number"}],
+                        "items": false
+                    },
+                    "plain": {
+                        "type": "array",
+                        "items": {"type": "string"}
+                    },
+                    "items": {
+                        "type": "array",
+                        "prefixItems": [{"type": "string"}],
+                        "default": {"items": [1, 2], "additionalItems": true}
+                    }
+                },
+                "required": ["coords"]
+            })
+        );
     }
 }

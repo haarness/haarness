@@ -852,11 +852,30 @@ impl PermissionEngine {
         passed_over: &dyn Fn(&str) -> bool,
         unmatched: PermissionDecision,
     ) -> Evaluation {
+        self.evaluate_passing_over_with_fold(operation, passed_over, unmatched, FOLD_PATH_CASE)
+    }
+
+    fn evaluate_passing_over_with_fold(
+        &self,
+        operation: &str,
+        passed_over: &dyn Fn(&str) -> bool,
+        unmatched: PermissionDecision,
+        fold_path_case: bool,
+    ) -> Evaluation {
         let operation = normalize_operation_alias(operation);
         let spellings = self.path_spellings(&operation);
-        let names = |rule: &&PermissionRule| {
-            rule_names(rule, &operation, &spellings, &self.real_folders)
+        let path_op = operation
+            .split_once(':')
+            .is_some_and(|(permission, _)| is_path_permission(permission));
+        let names_with = |rule: &PermissionRule, ignore_case: bool| {
+            rule_names(rule, &operation, &spellings, &self.real_folders, ignore_case)
                 && !passed_over(&rule.pattern)
+        };
+        let names = |rule: &&PermissionRule| {
+            names_with(
+                rule,
+                fold_path_case && path_op && rule.decision != PermissionDecision::Ask,
+            )
         };
         // Ceilings first and independently: their deny is final.
         for ceiling in std::iter::once(&self.ceilings).chain(&self.inherited) {
@@ -918,10 +937,43 @@ impl PermissionEngine {
                 configured: false,
             };
         }
-        let configured_at = self.rules.iter().rposition(|rule| names(&rule));
+        let mut configured_at = self.rules.iter().enumerate().rposition(|(index, rule)| {
+            let allow_fold = rule.decision == PermissionDecision::Allow && index >= self.builtin;
+            let ignore =
+                fold_path_case && path_op && (rule.decision == PermissionDecision::Deny || allow_fold);
+            names_with(rule, ignore)
+        });
+        // On case-insensitive volumes (macOS), an allow rule that matched only
+        // by folding letter case must never win over a later ask rule that
+        // matches the same path when case-folded. Fall back to exact case for
+        // allow/ask (while keeping denies case-insensitive).
+        if fold_path_case
+            && path_op
+            && let Some(at) = configured_at
+            && self.rules[at].decision == PermissionDecision::Allow
+            && !names_with(&self.rules[at], false)
+            && self.rules[at + 1..]
+                .iter()
+                .any(|rule| rule.decision == PermissionDecision::Ask && names_with(rule, true))
+        {
+            configured_at = self.rules.iter().rposition(|rule| {
+                names_with(rule, rule.decision == PermissionDecision::Deny)
+            });
+        }
         let configured = configured_at.map(|index| &self.rules[index]);
-        let grant = self.session_rules.iter().rfind(names);
-        let repository = self.repository_grants.iter().rfind(names);
+        let folded_ask_exists = fold_path_case
+            && path_op
+            && self
+                .rules
+                .iter()
+                .any(|rule| rule.decision == PermissionDecision::Ask && names_with(rule, true));
+        let grant_matches = |rule: &&PermissionRule| {
+            let ignore =
+                fold_path_case && path_op && rule.decision != PermissionDecision::Ask && !folded_ask_exists;
+            names_with(rule, ignore)
+        };
+        let grant = self.session_rules.iter().rfind(grant_matches);
+        let repository = self.repository_grants.iter().rfind(grant_matches);
         // An "always" answer or sharing consent never reopens a configured
         // deny: `always` on `git push origin` must not allow a denied
         // `git push --force`.
@@ -1144,13 +1196,18 @@ fn tool_denial<'a>(
 /// secret rules) or `~` matches as written, so it means what it always did;
 /// a secret rule also names a file of settings spelled in another case
 /// ([`is_secret_rule`]).
+/// Whether path permission rules fold letter case by default: macOS volumes
+/// are case-insensitive by default, so `.GitHub` opens `.github`.
+const FOLD_PATH_CASE: bool = cfg!(target_os = "macos");
+
 fn rule_names(
     rule: &PermissionRule,
     operation: &str,
     spellings: &[(String, bool)],
     real_folders: &std::collections::BTreeMap<String, String>,
+    ignore_case: bool,
 ) -> bool {
-    if names_as_written(rule, operation, spellings, real_folders) {
+    if names_as_written(rule, operation, spellings, real_folders, ignore_case) {
         return true;
     }
     let fold = |spelled: &str| {
@@ -1169,7 +1226,7 @@ fn rule_names(
         .iter()
         .map(|(spelled, absolute)| (fold(spelled).unwrap_or_else(|| spelled.clone()), *absolute))
         .collect();
-    names_as_written(rule, &operation, &spellings, real_folders)
+    names_as_written(rule, &operation, &spellings, real_folders, ignore_case)
 }
 
 /// Whether `rule` is one of the built-in `read` rules for secrets
@@ -1191,18 +1248,19 @@ fn names_as_written(
     operation: &str,
     spellings: &[(String, bool)],
     real_folders: &std::collections::BTreeMap<String, String>,
+    ignore_case: bool,
 ) -> bool {
     // A digest of one command is compared by equality alone, never matched.
     if is_exact_rule(&rule.pattern) {
         return false;
     }
-    if reads_over(rule, &rule.pattern, operation) {
+    if reads_over(rule, &rule.pattern, operation, ignore_case) {
         return true;
     }
     if operation.starts_with(EXTERNAL_DIRECTORY)
         && real_folders
             .get(&rule.pattern)
-            .is_some_and(|real| reads_over(rule, real, operation))
+            .is_some_and(|real| reads_over(rule, real, operation, ignore_case))
     {
         return true;
     }
@@ -1217,7 +1275,7 @@ fn names_as_written(
     }
     let absolute = Path::new(target).is_absolute();
     spellings.iter().any(|(spelled, spelled_absolute)| {
-        *spelled_absolute == absolute && reads_over(rule, &rule.pattern, spelled)
+        *spelled_absolute == absolute && reads_over(rule, &rule.pattern, spelled, ignore_case)
     })
 }
 
@@ -1228,13 +1286,15 @@ fn names_as_written(
 /// separators (`secrets\*`, `**\*.pem`) keeps refusing or asking for what
 /// it did. An allow, saved answers included, reads only the new way, so the
 /// new reading never widens one nor lifts a deny.
-fn reads_over(rule: &PermissionRule, pattern: &str, value: &str) -> bool {
-    rule_covers(pattern, value)
+fn reads_over(rule: &PermissionRule, pattern: &str, value: &str, ignore_case: bool) -> bool {
+    let is_path = value
+        .split_once(':')
+        .is_some_and(|(permission, _)| is_path_permission(permission));
+    let fold = ignore_case && is_path;
+    rule_covers_case(pattern, value, fold)
         || (rule.decision != PermissionDecision::Allow
-            && value
-                .split_once(':')
-                .is_some_and(|(permission, _)| is_path_permission(permission))
-            && wildcard_match(pattern, value))
+            && is_path
+            && pattern_match_case(&pattern.replace('\\', "/"), value, fold))
 }
 
 const EXTERNAL_DIRECTORY: &str = "external_directory:";
@@ -1856,6 +1916,10 @@ pub fn wildcard_match(pattern: &str, value: &str) -> bool {
 /// `list`, `external_directory`), as [`wildcard_match`] does for any other.
 #[must_use]
 pub fn rule_covers(pattern: &str, operation: &str) -> bool {
+    rule_covers_case(pattern, operation, false)
+}
+
+fn rule_covers_case(pattern: &str, operation: &str, ignore_case: bool) -> bool {
     let path = operation
         .split_once(':')
         .is_some_and(|(permission, _)| is_path_permission(permission));
@@ -1870,9 +1934,9 @@ pub fn rule_covers(pattern: &str, operation: &str) -> bool {
                 && operation.starts_with(EXTERNAL_DIRECTORY)
                 && folder.ends_with('/') =>
         {
-            path_rule_matches(pattern, &format!("{folder}{}", bash::ANY_NAME))
+            path_rule_matches_case(pattern, &format!("{folder}{}", bash::ANY_NAME), ignore_case)
         }
-        _ => path_rule_matches(pattern, operation),
+        _ => path_rule_matches_case(pattern, operation, ignore_case),
     }
 }
 
@@ -1893,18 +1957,17 @@ fn is_path_permission(permission: &str) -> bool {
     )
 }
 
-/// [`wildcard_match`] for a rule about file paths. Outside Windows `\*` and
-/// `\?` in the pattern match that character itself, so a rule names a folder
-/// or file whose name holds one (`/srv/drop\*/*` covers `/srv/drop*/notes`,
-/// not `/srv/dropbox/notes`), and any other backslash is `/` as before. On
-/// Windows, where `\` separates folders and no name may hold `*` or `?`, it is
-/// [`wildcard_match`].
+#[cfg(test)]
 #[must_use]
 pub fn path_rule_matches(pattern: &str, value: &str) -> bool {
+    path_rule_matches_case(pattern, value, false)
+}
+
+fn path_rule_matches_case(pattern: &str, value: &str, ignore_case: bool) -> bool {
     if cfg!(windows) || !holds_literal_wildcard(pattern) {
-        return wildcard_match(pattern, value);
+        return pattern_match_case(&pattern.replace('\\', "/"), value, ignore_case);
     }
-    pattern_match(pattern, value)
+    pattern_match_case(pattern, value, ignore_case)
 }
 
 /// `path` as a path rule names it alone (see [`path_rule_matches`]): outside
@@ -1941,9 +2004,13 @@ fn holds_literal_wildcard(pattern: &str) -> bool {
 /// names, and `/` before anything else. [`wildcard_match`] passes patterns
 /// without backslashes, so the two never share a cached pattern.
 fn pattern_match(pattern: &str, value: &str) -> bool {
+    pattern_match_case(pattern, value, false)
+}
+
+fn pattern_match_case(pattern: &str, value: &str, ignore_case: bool) -> bool {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
-    static CACHE: OnceLock<Mutex<HashMap<String, regex::Regex>>> = OnceLock::new();
+    static CACHE: OnceLock<Mutex<HashMap<(bool, String), regex::Regex>>> = OnceLock::new();
 
     let value = value.replace('\\', "/");
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
@@ -1951,7 +2018,7 @@ fn pattern_match(pattern: &str, value: &str) -> bool {
         let cache = cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(compiled) = cache.get(pattern) {
+        if let Some(compiled) = cache.get(&(ignore_case, pattern.to_owned())) {
             return compiled.is_match(&value);
         }
     }
@@ -1986,6 +2053,7 @@ fn pattern_match(pattern: &str, value: &str) -> bool {
     }
     let Ok(compiled) = regex::RegexBuilder::new(&format!("^{escaped}$"))
         .dot_matches_new_line(true)
+        .case_insensitive(ignore_case)
         .build()
     else {
         return false;
@@ -1997,7 +2065,7 @@ fn pattern_match(pattern: &str, value: &str) -> bool {
     if cache.len() > 512 {
         cache.clear();
     }
-    cache.insert(pattern.to_owned(), compiled);
+    cache.insert((ignore_case, pattern.to_owned()), compiled);
     matched
 }
 
@@ -3713,5 +3781,75 @@ mod tests {
         );
         assert_eq!(twin_among(&root, "many/Shot 1.00 PM.png", 3), None);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn case_folded_path_rules_block_case_variants_without_letting_allows_bypass_asks() {
+        let engine = PermissionEngine::new(vec![
+            rule("edit:.github/*", PermissionDecision::Deny),
+            rule("edit:*/.github/*", PermissionDecision::Deny),
+            rule("read:/Work/*", PermissionDecision::Allow),
+            rule("read:/work/secret/*", PermissionDecision::Ask),
+        ]);
+        // Case-folded deny covers alternate letter case (`.GitHub` vs `.github`).
+        assert_eq!(
+            engine
+                .evaluate_passing_over_with_fold(
+                    "edit:.GitHub/workflows/ci.yml",
+                    &|_| false,
+                    PermissionDecision::Ask,
+                    true,
+                )
+                .decision,
+            PermissionDecision::Deny
+        );
+        assert_eq!(
+            engine
+                .evaluate_passing_over_with_fold(
+                    "edit:sub/.GitHub/workflows/ci.yml",
+                    &|_| false,
+                    PermissionDecision::Ask,
+                    true,
+                )
+                .decision,
+            PermissionDecision::Deny
+        );
+        // Case-folded allow covers alternate letter case when no later ask matches.
+        assert_eq!(
+            engine
+                .evaluate_passing_over_with_fold(
+                    "read:/work/readme.md",
+                    &|_| false,
+                    PermissionDecision::Ask,
+                    true,
+                )
+                .decision,
+            PermissionDecision::Allow
+        );
+        // A case-folded allow must never bypass a later ask rule written in
+        // another case for a subdirectory.
+        assert_eq!(
+            engine
+                .evaluate_passing_over_with_fold(
+                    "read:/work/SECRET/token.txt",
+                    &|_| false,
+                    PermissionDecision::Ask,
+                    true,
+                )
+                .decision,
+            PermissionDecision::Ask
+        );
+        // Without case-folding (e.g. Linux), exact case applies.
+        assert_eq!(
+            engine
+                .evaluate_passing_over_with_fold(
+                    "read:/work/readme.md",
+                    &|_| false,
+                    PermissionDecision::Ask,
+                    false,
+                )
+                .decision,
+            PermissionDecision::Ask
+        );
     }
 }

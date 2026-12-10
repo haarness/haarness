@@ -414,7 +414,6 @@ env -u HAARNESS_SESSION_ID '{bin}' --data-dir '{isolated_data}' --workspace '{wf
         "agentdemo-run.txt",
         "serve-daemon.txt",
         "desktop-connect.txt",
-        "desktop-register.txt",
         "desktop-projects.txt",
     ] {
         let text = read(name);
@@ -424,6 +423,15 @@ env -u HAARNESS_SESSION_ID '{bin}' --data-dir '{isolated_data}' --workspace '{wf
         );
         assert!(!text.contains("exit 0"), "{name}: {text}");
     }
+    let desktop_register = read("desktop-register.txt");
+    assert!(
+        desktop_register.contains("Only you or Haarness Desktop"),
+        "desktop-register.txt: {desktop_register}"
+    );
+    assert!(
+        !desktop_register.contains("exit 0"),
+        "desktop-register.txt: {desktop_register}"
+    );
 
     // Host gateway API refused open and close from the agent's process.
     #[cfg(target_os = "macos")]
@@ -646,4 +654,267 @@ env -u HAARNESS_SESSION_ID '{bin}' --data-dir '{isolated_data}' --workspace '{wf
             .to_string();
         assert!(fixture.registry_paths().contains(&canonical_pty));
     }
+}
+
+#[test]
+fn agent_control_plane_cli_guards_and_desktop_remote_project_sync() {
+    let mut fixture = Fixture::new("control-plane-sync");
+    let (home_url, home_token, _) = fixture.connect(&fixture.chat_home.clone(), true);
+    let (proj_url, proj_token, _) = fixture.connect(&fixture.real_project.clone(), false);
+
+    // Extra local project to test Desktop forget / connect sync with Remote Control.
+    let synced_project = fixture.root.join("synced_project");
+    std::fs::create_dir_all(&synced_project).unwrap();
+    let canonical_real = dunce::canonicalize(&fixture.real_project)
+        .unwrap()
+        .display()
+        .to_string();
+    let canonical_synced = dunce::canonicalize(&synced_project)
+        .unwrap()
+        .display()
+        .to_string();
+
+    // Person opens synced_project via Desktop bridge -> appears in GET /v1/host/projects.
+    let mut connect_child = fixture
+        .haarness(&synced_project)
+        .arg("desktop")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write as _;
+        connect_child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(br#"{"action":"connect"}"#)
+            .unwrap();
+    }
+    let connect_out = connect_child.wait_with_output().unwrap();
+    assert!(
+        connect_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&connect_out.stderr)
+    );
+    fixture.servers.push(synced_project.clone());
+
+    let host_paths = || -> Vec<String> {
+        let (status, catalog) = api(&home_url, &home_token, "GET", "/host/projects", None);
+        assert_eq!(status, 200, "{catalog}");
+        catalog["workspaces"]
+            .as_array()
+            .expect("workspaces")
+            .iter()
+            .filter_map(|w| w["path"].as_str().map(str::to_owned))
+            .collect()
+    };
+    let initial = host_paths();
+    assert!(initial.contains(&canonical_real), "{initial:?}");
+    assert!(initial.contains(&canonical_synced), "{initial:?}");
+
+    // Person removes synced_project in Desktop (`action: "forget"`) -> hidden from Remote Control.
+    let mut forget_child = fixture
+        .haarness(&fixture.root)
+        .arg("desktop")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write as _;
+        forget_child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(
+                serde_json::to_vec(&json!({
+                    "action": "forget",
+                    "directories": [synced_project.display().to_string()],
+                }))
+                .unwrap()
+                .as_slice(),
+            )
+            .unwrap();
+    }
+    let forget_out = forget_child.wait_with_output().unwrap();
+    assert!(
+        forget_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&forget_out.stderr)
+    );
+    let after_forget = host_paths();
+    assert!(after_forget.contains(&canonical_real), "{after_forget:?}");
+    assert!(
+        !after_forget.contains(&canonical_synced),
+        "forgotten Desktop project should be hidden from /v1/host/projects: {after_forget:?}"
+    );
+
+    // Reopening synced_project in Desktop (`action: "connect"`) restores it to Remote Control.
+    let mut reopen_child = fixture
+        .haarness(&synced_project)
+        .arg("desktop")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write as _;
+        reopen_child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(br#"{"action":"connect"}"#)
+            .unwrap();
+    }
+    let reopen_out = reopen_child.wait_with_output().unwrap();
+    assert!(
+        reopen_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&reopen_out.stderr)
+    );
+    let after_reopen = host_paths();
+    assert!(
+        after_reopen.contains(&canonical_synced),
+        "reopened Desktop project should return to /v1/host/projects: {after_reopen:?}"
+    );
+
+    // Deleting a registered folder on disk drops it from Remote Control automatically.
+    let transient = fixture.root.join("transient_project");
+    std::fs::create_dir_all(&transient).unwrap();
+    let canonical_transient = dunce::canonicalize(&transient)
+        .unwrap()
+        .display()
+        .to_string();
+    let open_res = api(
+        &home_url,
+        &home_token,
+        "POST",
+        "/host/open",
+        Some(&json!({ "path": transient.display().to_string() })),
+    );
+    assert_eq!(open_res.0, 200, "{}", open_res.1);
+    fixture.servers.push(transient.clone());
+    assert!(host_paths().contains(&canonical_transient));
+    // Stop its server and delete the folder.
+    let _ = fixture
+        .haarness(&transient)
+        .args(["serve", "--stop"])
+        .output();
+    std::fs::remove_dir_all(&transient).unwrap();
+    assert!(
+        !host_paths().contains(&canonical_transient),
+        "deleted folder should disappear from /v1/host/projects"
+    );
+
+    // Now verify all control-plane CLI mutations are refused from an agent shell
+    // (even when HAARNESS_SESSION_ID is cleared).
+    let (thread_status, thread) = api(
+        &proj_url,
+        &proj_token,
+        "POST",
+        "/threads",
+        Some(&json!({
+            "title": "Control plane guard check",
+            "provider": "echo",
+            "model": "echo-1",
+        })),
+    );
+    assert!(
+        thread_status == 200 || thread_status == 201,
+        "create thread: {thread_status} {thread}"
+    );
+    let thread_id = thread["id"].as_str().expect("thread id").to_owned();
+    let out = fixture.root.join("agent-guards");
+    std::fs::create_dir_all(&out).unwrap();
+    let bin = env!("CARGO_BIN_EXE_haarness");
+    let fake_id = Uuid::now_v7().to_string();
+    let script = format!(
+        r#"
+set +e
+printf '{{"action":"write_configuration","id":"global-json","text":"{{}}","revision":""}}' | env -u HAARNESS_SESSION_ID '{bin}' desktop > '{out}/desktop-write.txt' 2>&1
+echo "exit $?" >> '{out}/desktop-write.txt'
+
+printf '{{"action":"set_credential","provider":"openai","key":"sk-bad"}}' | env -u HAARNESS_SESSION_ID '{bin}' desktop > '{out}/desktop-cred.txt' 2>&1
+echo "exit $?" >> '{out}/desktop-cred.txt'
+
+printf '{{"action":"forget","directories":["{real}"]}}' | env -u HAARNESS_SESSION_ID '{bin}' desktop > '{out}/desktop-forget.txt' 2>&1
+echo "exit $?" >> '{out}/desktop-forget.txt'
+
+env -u HAARNESS_SESSION_ID '{bin}' remote enable > '{out}/remote-enable.txt' 2>&1
+echo "exit $?" >> '{out}/remote-enable.txt'
+
+env -u HAARNESS_SESSION_ID '{bin}' remote disable '{fake_id}' > '{out}/remote-disable.txt' 2>&1
+echo "exit $?" >> '{out}/remote-disable.txt'
+
+env -u HAARNESS_SESSION_ID '{bin}' remote revoke '{fake_id}' > '{out}/remote-revoke.txt' 2>&1
+echo "exit $?" >> '{out}/remote-revoke.txt'
+
+env -u HAARNESS_SESSION_ID '{bin}' remote forget '{fake_id}' > '{out}/remote-forget.txt' 2>&1
+echo "exit $?" >> '{out}/remote-forget.txt'
+
+env -u HAARNESS_SESSION_ID '{bin}' remote status --json > '{out}/remote-status.txt' 2>&1
+echo "exit $?" >> '{out}/remote-status.txt'
+
+env -u HAARNESS_SESSION_ID '{bin}' auth set openai --key sk-agent-attempt > '{out}/auth-set.txt' 2>&1
+echo "exit $?" >> '{out}/auth-set.txt'
+
+env -u HAARNESS_SESSION_ID '{bin}' auth list > '{out}/auth-list.txt' 2>&1
+echo "exit $?" >> '{out}/auth-list.txt'
+
+env -u HAARNESS_SESSION_ID '{bin}' logout > '{out}/logout.txt' 2>&1
+echo "exit $?" >> '{out}/logout.txt'
+
+env -u HAARNESS_SESSION_ID '{bin}' browser setup --quiet > '{out}/browser-setup.txt' 2>&1
+echo "exit $?" >> '{out}/browser-setup.txt'
+
+printf '{{"action":"remote-access","change":"on","chatHome":"{chat}"}}' | env -u HAARNESS_SESSION_ID '{bin}' account --rpc > '{out}/account-remote.txt' 2>&1
+echo "exit $?" >> '{out}/account-remote.txt'
+"#,
+        out = out.display(),
+        real = fixture.real_project.display(),
+        chat = fixture.chat_home.display(),
+    );
+    let script_path = out.join("guards.sh");
+    std::fs::write(&script_path, script).unwrap();
+    run_agent_bash(
+        &proj_url,
+        &proj_token,
+        &thread_id,
+        &format!("sh '{}'", script_path.display()),
+    );
+
+    let read = |name: &str| std::fs::read_to_string(out.join(name)).unwrap();
+
+    for (file, expected) in [
+        ("desktop-write.txt", "Only you or Haarness Desktop"),
+        ("desktop-cred.txt", "Only you or Haarness Desktop"),
+        ("desktop-forget.txt", "Only you or Haarness Desktop"),
+        ("remote-enable.txt", "Only you can turn Remote Control"),
+        ("remote-disable.txt", "Only you can turn Remote Control"),
+        ("remote-revoke.txt", "Only you can turn Remote Control"),
+        ("remote-forget.txt", "Only you can turn Remote Control"),
+        ("auth-set.txt", "Only you can store or remove provider credentials"),
+        ("logout.txt", "Only you can sign out of Haarness"),
+        ("browser-setup.txt", "Only you can set up or remove Chrome integration"),
+        ("account-remote.txt", "Only you can change Haarness account"),
+    ] {
+        let text = read(file);
+        assert!(
+            !text.contains("exit 0") && text.contains(expected),
+            "{file} should refuse with {expected:?}: {text}"
+        );
+    }
+
+    // Read-only commands still succeed inside the agent shell without friction.
+    for file in ["remote-status.txt", "auth-list.txt"] {
+        let text = read(file);
+        assert!(text.contains("exit 0"), "{file} should succeed: {text}");
+    }
+
+    // Verify real_project is still visible in /v1/host/projects (agent forget failed).
+    assert!(host_paths().contains(&canonical_real));
 }

@@ -130,6 +130,24 @@ pub(crate) async fn run(
     }
 }
 
+impl BrowserArgs {
+    /// Whether this command installs or removes native messaging manifests in
+    /// the user's real browser profiles (rather than reading status or writing
+    /// to an explicit test `--manifest-dir`).
+    pub(crate) fn mutates_real_browsers(&self) -> bool {
+        let override_dir = std::env::var_os("HAARNESS_BROWSER_MANIFEST_DIR")
+            .is_some_and(|value| !value.is_empty());
+        if override_dir {
+            return false;
+        }
+        match &self.command {
+            BrowserCommand::Setup(args) => args.manifest_dirs.is_empty(),
+            BrowserCommand::Remove { .. } => true,
+            BrowserCommand::Status { .. } | BrowserCommand::NativeHost { .. } => false,
+        }
+    }
+}
+
 /// Chrome starts a host as `<path> chrome-extension://<id>/ [--parent-window=N]`;
 /// the wrapper turns that into `haarness browser native-host …`. Either form is
 /// the bridge, recognised before anything parses arguments, touches the data

@@ -1303,14 +1303,27 @@ function installHandlers() {
     });
   });
   handle("forget", async (_, id: string) => {
+    const removedLocal: string[] = [];
     for (const item of data().recent)
-      if (item.id === id || projectKey(item) === id)
-        { forgetNotifications(item.id); browserHost.disconnect(item.id); void sideChatStorage.drop(item.id + ":").catch(() => {}); }
+      if (item.id === id || projectKey(item) === id) {
+        forgetNotifications(item.id);
+        browserHost.disconnect(item.id);
+        void sideChatStorage.drop(item.id + ":").catch(() => {});
+        if (!item.remote && !item.chatHome) removedLocal.push(item.workspace);
+      }
     data().recent = data().recent.filter(
       (item) => item.id !== id && projectKey(item) !== id,
     );
     await persist();
     broadcast({ kind: "projects", data: data().recent });
+    // Hide removed local projects from Remote Control so phones and web stay
+    // aligned with Desktop until the project is explicitly reopened.
+    if (removedLocal.length > 0) {
+      await invoke(homedir(), false, ["desktop"], {
+        action: "forget",
+        directories: removedLocal,
+      }).catch(() => {});
+    }
   });
   handle("server", async (win, raw: unknown) => {
     const input = z

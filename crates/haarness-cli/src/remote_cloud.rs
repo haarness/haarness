@@ -38,6 +38,31 @@ impl RemoteArgs {
             RemoteCommand::Run { .. } | RemoteCommand::Enable { .. }
         )
     }
+
+    /// Whether this process is the detached connector child launched by
+    /// `spawn_connector` (whose origin is judged by its launcher).
+    pub(crate) fn is_background_child(&self) -> bool {
+        matches!(
+            self.command,
+            RemoteCommand::Run {
+                background_child: true,
+                ..
+            }
+        )
+    }
+
+    /// Whether this subcommand changes Remote Control exposure or host
+    /// registrations on this computer.
+    pub(crate) fn mutates_access(&self) -> bool {
+        matches!(
+            self.command,
+            RemoteCommand::Run { .. }
+                | RemoteCommand::Enable { .. }
+                | RemoteCommand::Disable { .. }
+                | RemoteCommand::Forget { .. }
+                | RemoteCommand::Revoke { .. }
+        )
+    }
 }
 #[derive(Subcommand)]
 enum RemoteCommand {
@@ -49,6 +74,9 @@ enum RemoteCommand {
         /// Publish only this chat and its child chats, instead of host-wide project access.
         #[arg(long = "chat")]
         session: Option<Uuid>,
+        /// Internal marker used when `remote enable` or Desktop launches a background connector.
+        #[arg(long, hide = true)]
+        background_child: bool,
     },
     /// Start a background connector for this login. Does not install an OS startup service.
     Enable {
@@ -277,7 +305,11 @@ pub async fn run(paths: &Paths, workspace: &Path, trust: bool, args: RemoteArgs)
             println!("Remote access revoked. Local files and chats are retained.");
             return Ok(());
         }
-        RemoteCommand::Run { name, session } => {
+        RemoteCommand::Run {
+            name,
+            session,
+            background_child: _,
+        } => {
             let name = name.unwrap_or_else(haarness_account::computer_name);
             let status = client.status().await?;
             let account = status["selectedAccountId"]
@@ -1971,7 +2003,7 @@ async fn spawn_connector(
     if chat_home {
         command.arg("--chat-home");
     }
-    command.args(["remote", "run", "--name", name]);
+    command.args(["remote", "run", "--background-child", "--name", name]);
     if let Some(chat) = session {
         command.arg("--chat").arg(chat.to_string());
     }

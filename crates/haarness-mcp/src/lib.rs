@@ -2040,6 +2040,7 @@ impl McpStart {
                             ));
                         command.args(&config.args);
                         if let Some(cwd) = &config.cwd {
+                            check_working_dir(name, Path::new(cwd))?;
                             command.current_dir(cwd);
                         }
                         for name in haarness_core::private_env_names() {
@@ -4153,6 +4154,7 @@ async fn resolve_headers(
         command
     };
     if let Some(cwd) = &config.cwd {
+        check_working_dir(name, Path::new(cwd))?;
         command.current_dir(cwd);
     }
     for name in haarness_core::private_env_names() {
@@ -4306,6 +4308,28 @@ fn cmd_helper(
     }
     output.push_str(rest);
     (output, values)
+}
+
+/// Verify that a configured MCP working directory exists and is a folder
+/// before spawning a child process in it, so a deleted, moved, or unmounted
+/// project folder produces an actionable error instead of a misleading
+/// `ENOENT` blaming the executable (such as `npx`).
+fn check_working_dir(name: &str, cwd: &Path) -> CoreResult<()> {
+    match std::fs::metadata(cwd) {
+        Ok(meta) if meta.is_dir() => Ok(()),
+        Ok(_) => Err(CoreError::Tool(format!(
+            "MCP server \"{name}\" could not start: working directory {} is not a folder",
+            cwd.display()
+        ))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(CoreError::Tool(
+            format!(
+                "MCP server \"{name}\" could not start: folder {} does not exist (it may have been moved, deleted, or unmounted)",
+                cwd.display()
+            ),
+        )),
+        // Permission errors or other OS errors fall through to spawn.
+        Err(_) => Ok(()),
+    }
 }
 
 fn refreshable_helper_error(error: &CoreError) -> bool {
@@ -9527,6 +9551,30 @@ mod recovery_tests {
         assert_ne!(
             Some(credential),
             schema_identity("fixture", &config, Some(&root))
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn missing_working_directory_reports_folder_name_clearly() {
+        let root = std::env::temp_dir().join(format!(
+            "haarness-mcp-missing-cwd-{}",
+            uuid::Uuid::now_v7()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        assert!(check_working_dir("demo", &root).is_ok());
+
+        let file = root.join("not-a-dir.txt");
+        std::fs::write(&file, "x").unwrap();
+        let file_err = check_working_dir("demo", &file).unwrap_err().to_string();
+        assert!(file_err.contains("is not a folder"), "{file_err}");
+
+        let gone = root.join("deleted-project");
+        let missing_err = check_working_dir("demo", &gone).unwrap_err().to_string();
+        assert!(missing_err.contains("does not exist"), "{missing_err}");
+        assert!(
+            missing_err.contains(&gone.display().to_string()),
+            "{missing_err}"
         );
         std::fs::remove_dir_all(root).unwrap();
     }
