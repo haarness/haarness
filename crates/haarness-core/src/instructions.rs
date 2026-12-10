@@ -153,6 +153,54 @@ pub fn segment(source: &str, content: &str) -> String {
     )
 }
 
+/// Remove HTML comments (`<!-- ... -->`) outside fenced code blocks and inline
+/// code spans so maintainer notes in instruction files are not sent to the
+/// model or scanned for `@` imports. Unclosed `<!--` sequences stay intact, a
+/// comment standing alone on its line drops that line without leaving a blank
+/// line behind, and text without `<!--` is returned unchanged byte-for-byte.
+#[must_use]
+pub fn strip_html_comments(content: &str) -> std::borrow::Cow<'_, str> {
+    if !content.contains("<!--") {
+        return std::borrow::Cow::Borrowed(content);
+    }
+    let masked = mask_code(content);
+    let mut out = String::with_capacity(content.len());
+    let mut cursor = 0usize;
+    let mut removed_any = false;
+    while let Some(rel_start) = masked[cursor..].find("<!--") {
+        let start = cursor + rel_start;
+        let search_end = start + 4;
+        let Some(rel_close) = masked[search_end..].find("-->") else {
+            break;
+        };
+        let end = search_end + rel_close + 3;
+        removed_any = true;
+        out.push_str(&content[cursor..start]);
+        cursor = end;
+        // If this comment stood alone on its line (only horizontal whitespace
+        // before it on the current line and only horizontal whitespace up to
+        // the line ending after it), drop the whole line.
+        let line_start = out.rfind('\n').map_or(0, |index| index + 1);
+        let next_newline = content[end..].find('\n').map(|index| end + index);
+        let line_stop = next_newline.map_or(content.len(), |index| index + 1);
+        let before_blank = out[line_start..]
+            .bytes()
+            .all(|byte| matches!(byte, b' ' | b'\t'));
+        let after_blank = content[end..line_stop]
+            .bytes()
+            .all(|byte| matches!(byte, b' ' | b'\t' | b'\r' | b'\n'));
+        if before_blank && after_blank {
+            out.truncate(line_start);
+            cursor = line_stop;
+        }
+    }
+    if !removed_any {
+        return std::borrow::Cow::Borrowed(content);
+    }
+    out.push_str(&content[cursor..]);
+    std::borrow::Cow::Owned(out)
+}
+
 /// Blank fenced blocks (``` or ~~~) and single-line inline code spans with
 /// spaces of equal byte length, so offsets found in the result index the
 /// original text.
@@ -681,7 +729,7 @@ fn read_within(path: &Path, limit: usize) -> Option<String> {
         .take(limit as u64 + 1)
         .read_to_string(&mut text)
         .ok()?;
-    (text.len() <= limit).then_some(text)
+    (text.len() <= limit).then(|| strip_html_comments(&text).into_owned())
 }
 
 /// Files where tools keep keys and credentials: SSH, cloud and cluster tools, package registries, Git, and key
@@ -1341,6 +1389,70 @@ mod tests {
             text.contains("[Instruction import omitted: public/link.md (a read rule denies it)]"),
             "{text}"
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn html_comments_are_removed_outside_code_and_never_trigger_imports() {
+        use std::borrow::Cow;
+
+        // Text with no HTML comment is returned borrowed and byte-for-byte unchanged.
+        let plain = "Use cargo test.\n";
+        assert!(matches!(strip_html_comments(plain), Cow::Borrowed(s) if s == plain));
+
+        // Standalone comment lines vanish cleanly; inline comments vanish in place;
+        // comments inside fenced or inline code and unclosed comments stay intact.
+        let input = "\
+Line one
+<!-- standalone note
+spanning two lines -->
+Line two <!-- inline note --> end
+`<!-- inline code -->`
+```markdown
+<!-- fenced backticks -->
+```
+~~~
+<!-- fenced tildes -->
+~~~
+<!-- unclosed comment
+";
+        let stripped = strip_html_comments(input);
+        assert_eq!(
+            stripped.as_ref(),
+            "\
+Line one
+Line two  end
+`<!-- inline code -->`
+```markdown
+<!-- fenced backticks -->
+```
+~~~
+<!-- fenced tildes -->
+~~~
+<!-- unclosed comment
+"
+        );
+
+        // An `@import` inside an HTML comment is ignored when loading instruction files.
+        let root = std::env::temp_dir().join(format!(
+            "haarness-instruction-comments-{}",
+            uuid::Uuid::now_v7()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("hidden.md"), "SHOULD_NOT_LOAD").unwrap();
+        fs::write(root.join("visible.md"), "VISIBLE_IMPORT").unwrap();
+        fs::write(
+            root.join("AGENTS.md"),
+            "<!-- maintainer note: @hidden.md -->\n@visible.md\n",
+        )
+        .unwrap();
+        let mut budget = ImportBudget::default();
+        let loaded =
+            read_with_imports(&root.join("AGENTS.md"), &root, &mut budget, false, &|_| None)
+                .unwrap();
+        assert!(!loaded.contains("SHOULD_NOT_LOAD"), "{loaded}");
+        assert!(!loaded.contains("maintainer note"), "{loaded}");
+        assert!(loaded.contains("VISIBLE_IMPORT"), "{loaded}");
         fs::remove_dir_all(root).unwrap();
     }
 }

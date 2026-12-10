@@ -225,32 +225,79 @@ fn token_count(value: &str) -> bool {
             .any(|word| value.eq_ignore_ascii_case(word))
 }
 
-/// `pairs` (`a=1&b=2`, a query or fragment) with the value of each
-/// credential-named parameter hidden. Borrowed when nothing is hidden.
+/// `pairs` (`a=1&b=2`, a query, fragment, or `?query#fragment` tail) with
+/// credential-named parameter values and embedded URL credentials hidden.
+/// Any segment containing `@` is treated as carrying credentials; when an
+/// earlier segment holds `//`, every segment from the first such `//` through
+/// the `@` is hidden too, so passwords holding raw `?`, `&`, `#`, or `//`
+/// inside a nested URL cannot leak. Borrowed when nothing is hidden.
 fn parameters(pairs: &str) -> Cow<'_, str> {
-    let mut hidden = false;
-    let shown: Vec<Cow<'_, str>> = pairs
-        .split('&')
-        .map(|pair| {
-            let Some((raw_name, value)) = pair.split_once('=') else {
-                return Cow::Borrowed(pair);
-            };
+    fn value_of(segment: &str) -> &str {
+        segment
+            .split_once('=')
+            .map_or(segment, |(_, value)| value)
+    }
+    if pairs.is_empty() {
+        return Cow::Borrowed(pairs);
+    }
+    let mut segments: Vec<(Option<char>, &str)> = Vec::new();
+    let mut delimiter: Option<char> = None;
+    let mut start = 0usize;
+    for (index, character) in pairs.char_indices() {
+        if matches!(character, '&' | '?' | '#') {
+            if delimiter.is_some() || index > start {
+                segments.push((delimiter, &pairs[start..index]));
+            }
+            delimiter = Some(character);
+            start = index + character.len_utf8();
+        }
+    }
+    if delimiter.is_some() || start < pairs.len() {
+        segments.push((delimiter, &pairs[start..]));
+    }
+    let mut redact_flags = vec![false; segments.len()];
+    for (index, (_, segment)) in segments.iter().enumerate() {
+        if let Some((raw_name, value)) = segment.split_once('=') {
             let name = url::form_urlencoded::parse(raw_name.as_bytes())
                 .next()
                 .map(|(name, _)| name.into_owned())
                 .unwrap_or_default();
-            if value.is_empty() || value == REDACTED || !secret_parameter(&name, value) {
-                return Cow::Borrowed(pair);
+            if !value.is_empty() && value != REDACTED && secret_parameter(&name, value) {
+                redact_flags[index] = true;
             }
-            hidden = true;
-            Cow::Owned(format!("{raw_name}={REDACTED}"))
-        })
-        .collect();
-    if hidden {
-        Cow::Owned(shown.join("&"))
-    } else {
-        Cow::Borrowed(pairs)
+        }
+        let value = value_of(segment);
+        if value.contains('@') && value != REDACTED {
+            redact_flags[index] = true;
+            if let Some(first_nested) = (0..index).find(|&at| value_of(segments[at].1).contains("//"))
+            {
+                for flag in &mut redact_flags[first_nested..=index] {
+                    *flag = true;
+                }
+            }
+        }
     }
+    if !redact_flags.iter().any(|&flag| flag) {
+        return Cow::Borrowed(pairs);
+    }
+    let mut out = String::with_capacity(pairs.len());
+    for ((delim, segment), hide) in segments.into_iter().zip(redact_flags) {
+        if let Some(delim) = delim {
+            out.push(delim);
+        }
+        if !hide {
+            out.push_str(segment);
+        } else if let Some((raw_name, value)) = segment.split_once('=') {
+            out.push_str(raw_name);
+            out.push('=');
+            if !value.is_empty() {
+                out.push_str(REDACTED);
+            }
+        } else if !segment.is_empty() {
+            out.push_str(REDACTED);
+        }
+    }
+    Cow::Owned(out)
 }
 
 /// A URL with its user name, password and the values of credential-named
@@ -265,10 +312,10 @@ pub fn url(text: &str) -> Cow<'_, str> {
         return unparsed_url(text);
     };
     let userinfo = !parsed.username().is_empty() || parsed.password().is_some();
-    let query = parsed.query().map(parameters);
-    let fragment = parsed.fragment().map(parameters);
-    let hides = |part: &Option<Cow<'_, str>>| matches!(part, Some(Cow::Owned(_)));
-    if !userinfo && !hides(&query) && !hides(&fragment) {
+    let tail = &parsed[url::Position::AfterPath..];
+    let tail_redacted = parameters(tail);
+    let tail_changed = matches!(tail_redacted, Cow::Owned(_));
+    if !userinfo && !tail_changed {
         return Cow::Borrowed(text);
     }
     let mut shown = format!("{}:", parsed.scheme());
@@ -280,14 +327,7 @@ pub fn url(text: &str) -> Cow<'_, str> {
         shown.push('@');
     }
     shown.push_str(&parsed[url::Position::BeforeHost..url::Position::AfterPath]);
-    if let Some(query) = query {
-        shown.push('?');
-        shown.push_str(&query);
-    }
-    if let Some(fragment) = fragment {
-        shown.push('#');
-        shown.push_str(&fragment);
-    }
+    shown.push_str(&tail_redacted);
     Cow::Owned(shown)
 }
 
@@ -2428,5 +2468,29 @@ mod tests {
             assert!(clipped.chars().count() <= max.max(1), "{max}: {clipped:?}");
             assert!(!clipped.contains("秘密"));
         }
+    }
+
+    #[test]
+    fn nested_url_credentials_in_query_and_fragment_are_redacted() {
+        for raw in [
+            "http://host.example/p?next=http://user:sEcReT@other.example",
+            "http://host.example/p?next=http://user:sEcReT?x@other.example",
+            "http://host.example/p?next=http://user:sEcReT&x@other.example",
+            "http://host.example/p?a=1&next=http://user:sEcReT#x@other.example",
+            "http://host.example/p?next=http://user:sEcReT?//?@other.example",
+            "http://host.example/p?next=http://user:sEcReT&//#x@other.example",
+            "http://host.example/p?http://user:sEcReT?x@other.example",
+            "http://host.example/p?http://user:sEcReT#x@other.example",
+        ] {
+            let shown = url(raw);
+            assert!(!shown.contains("sEcReT"), "{raw} -> {shown}");
+            assert!(!shown.contains("user:"), "{raw} -> {shown}");
+            assert!(shown.contains(REDACTED), "{raw} -> {shown}");
+        }
+        // Safe parameters before the nested URL stay readable.
+        assert_eq!(
+            url("http://host.example/p?a=1&next=http://user:sEcReT#x@other.example"),
+            "http://host.example/p?a=1&next=<redacted>#<redacted>"
+        );
     }
 }

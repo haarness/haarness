@@ -1267,8 +1267,25 @@ fn file_from_diff_path(value: &str) -> Option<String> {
 
 fn file_from_git_header(header: &str) -> Option<String> {
     if header.starts_with('"') {
-        let (_, end) = parse_quoted_path(header)?;
-        return file_from_diff_path(header[end..].trim_start());
+        let (first, _) = parse_quoted_path(header)?;
+        let file = first
+            .strip_prefix("a/")
+            .or_else(|| first.strip_prefix("b/"))
+            .unwrap_or(&first)
+            .to_owned();
+        return safe_relative_path(&file).then_some(file);
+    }
+    // With renames disabled, Git names the same file twice: `a/<name> b/<name>`.
+    // Splitting at the midpoint handles filenames that themselves contain ` b/`.
+    if header.len() >= 5 && (header.len() - 1).is_multiple_of(2) {
+        let half = (header.len() - 1) / 2;
+        if let Some(name) = header.get(2..half)
+            && header.starts_with("a/")
+            && header.get(half..half + 3) == Some(" b/")
+            && header.get(half + 3..) == Some(name)
+        {
+            return safe_relative_path(name).then(|| name.to_owned());
+        }
     }
     let separator = header.find(" b/")?;
     file_from_diff_path(&header[separator + 1..])
@@ -2182,5 +2199,19 @@ mod tests {
             .skip_while(|line| !line.starts_with("@@"))
             .filter(|line| line.starts_with('+'))
             .count()
+    }
+
+    #[test]
+    fn git_header_extracts_filenames_containing_b_slash_and_dash() {
+        assert_eq!(
+            file_from_git_header("a/dir/foo b/bar.txt b/dir/foo b/bar.txt"),
+            Some("dir/foo b/bar.txt".to_owned())
+        );
+        assert_eq!(
+            file_from_git_header(r#""a/tab\tname" "b/tab\tname""#),
+            Some("tab\tname".to_owned())
+        );
+        assert_eq!(file_from_git_header("a/- b/-"), Some("-".to_owned()));
+        assert!(safe_relative_path("-"));
     }
 }
