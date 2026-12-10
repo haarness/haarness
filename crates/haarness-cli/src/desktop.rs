@@ -31,6 +31,11 @@ enum Request {
     Register {
         directories: Vec<PathBuf>,
     },
+    /// Hide projects the user removed from Desktop so Remote Control stops
+    /// advertising them too.
+    Forget {
+        directories: Vec<PathBuf>,
+    },
     Configuration,
     ReadConfiguration {
         id: String,
@@ -88,6 +93,11 @@ pub async fn run(
     let request: Request = serde_json::from_slice(&bytes).context("Invalid desktop request")?;
     let manager = base_paths.workspace_manager()?;
     let live_agent = for_agent && super::targets_live_registry(base_paths, false);
+    if live_agent && mutates_control_plane(&request) {
+        bail!(
+            "Only you or Haarness Desktop can change settings, credentials, or projects; this command runs for an agent. Run it yourself."
+        );
+    }
     let (paths, trust) = match &request {
         Request::Connect => {
             let current = super::register_workspace(
@@ -98,6 +108,15 @@ pub async fn run(
                 false,
             )?;
             let chat_home = current.chat_home;
+            // Reopening a project in Desktop makes it visible to Remote
+            // Control again if it had been hidden earlier.
+            if !for_agent
+                && !chat_home
+                && super::remote::hidden_projects(base_paths)
+                    .is_ok_and(|hidden| hidden.contains(&current.id))
+            {
+                let _ = super::remote::set_visible(base_paths, &current.id, true);
+            }
             let migrate_legacy = !chat_home && manager.registered_count()? == 1;
             let scoped = base_paths.scoped(&current.id, migrate_legacy)?;
             (scoped, !(disable_project_config || chat_home))
@@ -135,6 +154,31 @@ pub async fn run(
     let output = execute(&paths, workspace, trust, request).await?;
     println!("{}", serde_json::to_string(&output)?);
     Ok(())
+}
+
+/// Whether a Desktop bridge request mutates global configuration, credentials,
+/// keychain secrets, assets, or project visibility on the live data plane.
+/// Agents use their permissioned tools instead of Desktop's private bridge.
+fn mutates_control_plane(request: &Request) -> bool {
+    match request {
+        Request::WriteConfiguration { .. }
+        | Request::SetCredential { .. }
+        | Request::RemoveCredential { .. }
+        | Request::StoreMcpSecret { .. }
+        | Request::RemoveMcpSecrets { .. }
+        | Request::Forget { .. }
+        | Request::Register { .. } => true,
+        Request::Asset { input, .. } => !matches!(
+            input.get("action").and_then(Value::as_str),
+            Some("list" | "get" | "describe" | "status" | "inspect" | "read")
+        ),
+        Request::Connect
+        | Request::Projects { .. }
+        | Request::Configuration
+        | Request::ReadConfiguration { .. }
+        | Request::Credentials
+        | Request::Extensions { .. } => false,
+    }
 }
 
 async fn execute(paths: &Paths, workspace: &Path, trust: bool, request: Request) -> Result<Value> {
@@ -195,6 +239,19 @@ async fn execute(paths: &Paths, workspace: &Path, trust: bool, request: Request)
                 }
             });
             Ok(json!({}))
+        }
+        Request::Forget { directories } => {
+            let manager = paths.workspace_manager()?;
+            let mut hidden = Vec::new();
+            for directory in &directories {
+                if let Some(found) = manager.find_by_path(directory)?
+                    && !found.chat_home
+                {
+                    super::remote::set_visible(paths, &found.id, false)?;
+                    hidden.push(found.id);
+                }
+            }
+            Ok(json!({"hidden": hidden}))
         }
         Request::Asset { kind, input } => {
             let service = super::management::ManagementService::new(

@@ -289,6 +289,14 @@ pub async fn account(args: &AccountArgs, paths: &super::Paths) -> Result<()> {
             .take(64 * 1024)
             .read_to_string(&mut input)?;
         let input: Value = serde_json::from_str(&input)?;
+        if haarness_core::process_tree::this_process_for_agent()
+            && super::targets_live_registry(paths, false)
+            && rpc_mutates_control_plane(&input)
+        {
+            bail!(
+                "Only you can change Haarness account sign-in, active account, or Remote Control access; this command runs for an agent. Run it yourself."
+            );
+        }
         let value = match input["action"].as_str() {
             // Signed out is an answer here, not a failure: Desktop shows no
             // computers until there is an account to list them from.
@@ -315,6 +323,14 @@ pub async fn account(args: &AccountArgs, paths: &super::Paths) -> Result<()> {
         };
         println!("{value}");
         return Ok(());
+    }
+    if (args.select.is_some() || args.router.is_some())
+        && haarness_core::process_tree::this_process_for_agent()
+        && super::targets_live_registry(paths, false)
+    {
+        bail!(
+            "Only you can switch the active Haarness account or router; this command runs for an agent. Run it yourself."
+        );
     }
     if let Some(id) = &args.select {
         client.select_account(id).await?;
@@ -382,6 +398,25 @@ pub async fn logout(paths: &super::Paths) -> Result<()> {
     );
     Ok(())
 }
+/// Whether an `account --rpc` payload changes sign-in state, active account,
+/// router selection, or Remote Control access rather than reading status.
+fn rpc_mutates_control_plane(input: &Value) -> bool {
+    match input.get("action").and_then(Value::as_str) {
+        Some(
+            "login"
+            | "cancel"
+            | "logout"
+            | "select"
+            | "select-router"
+            | "create-workspace"
+            | "workspace-start"
+            | "workspace-stop",
+        ) => true,
+        Some("remote-access") => input.get("change").is_some_and(Value::is_string),
+        _ => false,
+    }
+}
+
 /// Desktop's remote access control: whether this computer can be reached
 /// from Cloud (`change` absent), and turning that on, off, or back on when
 /// Desktop starts (`restore`). Desktop names its chat home as `chatHome`,
