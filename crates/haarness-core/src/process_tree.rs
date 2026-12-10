@@ -793,12 +793,81 @@ fn below_program(rows: &[Process], pid: u32, own: Option<&str>) -> bool {
     false
 }
 
+/// Read the process table directly from `/proc/<pid>/stat` on Linux so minimal
+/// systems and containers without `procps` (`/bin/ps`) still report ancestry.
+#[cfg(target_os = "linux")]
+fn proc_table() -> Option<Vec<Process>> {
+    let entries = std::fs::read_dir("/proc").ok()?;
+    let mut rows = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if !name.bytes().all(|byte| byte.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+            continue;
+        };
+        if let Some(process) = parse_proc_stat(&stat) {
+            rows.push(process);
+        }
+    }
+    (!rows.is_empty()).then_some(rows)
+}
+
+/// Parse one Linux `/proc/<pid>/stat` line into a [`Process`].
+///
+/// Format (`proc(5)`): `<pid> (<comm>) <state> <ppid> <pgrp> <session> <tty_nr> ...`.
+/// `comm` may contain spaces or parentheses, so it spans from the first `(` to the last `)`.
+#[cfg(any(target_os = "linux", all(unix, test)))]
+fn parse_proc_stat(text: &str) -> Option<Process> {
+    let open = text.find('(')?;
+    let close = text.rfind(')')?;
+    if close <= open {
+        return None;
+    }
+    let pid: u32 = text[..open].trim().parse().ok()?;
+    let comm = text[open + 1..close].trim();
+    let program = Path::new(comm)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| comm.to_owned());
+    if program.is_empty() {
+        return None;
+    }
+    let mut fields = text[close + 1..].split_ascii_whitespace();
+    let _state = fields.next()?;
+    let parent: u32 = fields.next()?.parse().ok()?;
+    let group: i32 = fields.next()?.parse().ok()?;
+    let session: u32 = fields.next()?.parse().ok()?;
+    let tty_nr: i32 = fields.next()?.parse().ok()?;
+    Some(Process {
+        pid,
+        parent,
+        group,
+        session_leader: session == pid,
+        tty: tty_nr != 0,
+        program,
+    })
+}
+
 /// The process table, each program named by the file the system ran for it (`ucomm`): `comm` on macOS is the name a
-/// process was started under, which a link or its parent chooses. `ps` is the system's own, whatever the PATH says.
+/// process was started under, which a link or its parent chooses. On Linux, `/proc/<pid>/stat` is read directly so
+/// minimal systems without `procps` work without spawning `ps`. Elsewhere, `ps` is the system's own, whatever the PATH
+/// says, with separate `-o` arguments so older `procps` versions do not treat trailing columns as a custom header.
 #[cfg(unix)]
 fn table() -> Option<Vec<Process>> {
+    #[cfg(target_os = "linux")]
+    if let Some(rows) = proc_table() {
+        return Some(rows);
+    }
     let mut command = std::process::Command::new("/bin/ps");
-    command.args(["-A", "-o", "pid=,ppid=,pgid=,stat=,tty=,ucomm="]);
+    command.args([
+        "-A", "-o", "pid=", "-o", "ppid=", "-o", "pgid=", "-o", "stat=", "-o", "tty=", "-o",
+        "ucomm=",
+    ]);
     let output = output_within(command, LOOKUP_TIME)?;
     output
         .status
@@ -1598,5 +1667,37 @@ mod tests {
         assert!(!below_pids(&rows, 201, false, &sibling_server));
         assert!(!below_pids(&rows, 100, false, &live_server));
         assert!(below_pids(&rows, 100, true, &live_server));
+    }
+
+    #[test]
+    fn parse_proc_stat_reads_linux_fields_and_comm_with_parens() {
+        let plain = parse_proc_stat("7 (haarness) R 1 7 1 0 -1 4194304").unwrap();
+        assert_eq!(
+            plain,
+            Process {
+                pid: 7,
+                parent: 1,
+                group: 7,
+                session_leader: false,
+                tty: false,
+                program: "haarness".into(),
+            }
+        );
+
+        let tty_leader = parse_proc_stat("42 (Web (Content)) S 1 42 42 34816 42 4194304").unwrap();
+        assert_eq!(
+            tty_leader,
+            Process {
+                pid: 42,
+                parent: 1,
+                group: 42,
+                session_leader: true,
+                tty: true,
+                program: "Web (Content)".into(),
+            }
+        );
+
+        assert!(parse_proc_stat("7 () R 1 7 1 0").is_none());
+        assert!(parse_proc_stat("malformed").is_none());
     }
 }
