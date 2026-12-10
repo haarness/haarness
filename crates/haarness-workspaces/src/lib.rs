@@ -144,11 +144,28 @@ impl WorkspaceManager {
             .workspaces
             .iter()
             .find(|workspace| same_path(Path::new(&workspace.path), &path));
+        if let Some(home) = self.chat_home_containing(&snapshot, &path) {
+            return Err(WorkspaceError::Invalid(format!(
+                "{} is inside the chat home ({}); chats without a project live in the chat home and cannot be registered as projects",
+                path.display(),
+                home.display()
+            )));
+        }
         if chat_home && !registered.is_some_and(|workspace| workspace.chat_home) {
             // The chat home is a folder of Haarness's own, never a project.
             if registered.is_some() {
                 return Err(WorkspaceError::Invalid(format!(
                     "{} is already a project in Haarness; the chat home must be a folder of its own",
+                    path.display()
+                )));
+            }
+            if snapshot
+                .workspaces
+                .iter()
+                .any(|workspace| is_inside_dir(&path, Path::new(&workspace.path)))
+            {
+                return Err(WorkspaceError::Invalid(format!(
+                    "{} contains a project in Haarness; the chat home must be a folder of its own",
                     path.display()
                 )));
             }
@@ -180,6 +197,13 @@ impl WorkspaceManager {
         };
         self.with_registry_mut(|registry| {
             let now = Utc::now();
+            if let Some(home) = self.chat_home_containing(registry, &path) {
+                return Err(WorkspaceError::Invalid(format!(
+                    "{} is inside the chat home ({}); chats without a project live in the chat home and cannot be registered as projects",
+                    path.display(),
+                    home.display()
+                )));
+            }
             let index = registry
                 .workspaces
                 .iter()
@@ -187,6 +211,18 @@ impl WorkspaceManager {
             // Marked as the chat home meanwhile, it is its own root all the same.
             let chat_home =
                 chat_home || index.is_some_and(|index| registry.workspaces[index].chat_home);
+            if chat_home
+                && !index.is_some_and(|index| registry.workspaces[index].chat_home)
+                && registry
+                    .workspaces
+                    .iter()
+                    .any(|workspace| is_inside_dir(&path, Path::new(&workspace.path)))
+            {
+                return Err(WorkspaceError::Invalid(format!(
+                    "{} contains a project in Haarness; the chat home must be a folder of its own",
+                    path.display()
+                )));
+            }
             if chat_home {
                 self.mark_chat_home(&path)?;
             }
@@ -270,20 +306,51 @@ impl WorkspaceManager {
         let manager = self.clone();
         register_folders(
             directories,
-            Arc::new(move |path: &Path| path.is_dir().then(|| manager.register_local(path))),
+            Arc::new(move |path: &Path| {
+                if !path.is_dir() || manager.is_inside_chat_home(path).unwrap_or(false) {
+                    return None;
+                }
+                Some(manager.register_local(path))
+            }),
             PROBE_PATIENCE,
         )
     }
 
-    /// How many project workspaces are registered (the chat home is none).
-    /// Registry metadata only: startup must not probe unrelated directories.
+    /// How many project workspaces are registered (the chat home and folders
+    /// inside it are none). Registry metadata only: startup must not probe
+    /// unrelated directories.
     pub fn registered_count(&self) -> Result<usize> {
-        Ok(self
-            .read_registry_locked()?
+        let registry = self.read_registry_locked()?;
+        let homes = self.chat_home_roots(&registry);
+        Ok(registry
             .workspaces
             .iter()
-            .filter(|workspace| !workspace.chat_home)
+            .filter(|workspace| !is_chat_home_member(&homes, workspace))
             .count())
+    }
+
+    /// Look up an already-registered workspace by directory path without
+    /// modifying the registry or registering an unknown folder.
+    pub fn find_by_path(&self, path: &Path) -> Result<Option<WorkspaceInfo>> {
+        let canonical = dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let registry = self.read_registry_locked()?;
+        Ok(registry
+            .workspaces
+            .into_iter()
+            .find(|workspace| same_path(Path::new(&workspace.path), &canonical)))
+    }
+
+    /// Every known chat home root (from both the registry and `chat-home.json`).
+    pub fn chat_home_paths(&self) -> Result<Vec<PathBuf>> {
+        let registry = self.read_registry_locked()?;
+        Ok(self.chat_home_roots(&registry))
+    }
+
+    /// Whether `path` lies strictly inside any registered chat home (such as
+    /// a chat's own folder under `Chat folders/<date>/<name>`).
+    pub fn is_inside_chat_home(&self, path: &Path) -> Result<bool> {
+        let registry = self.read_registry_locked()?;
+        Ok(self.chat_home_containing(&registry, path).is_some())
     }
 
     /// The registered workspaces as stored, without looking at any folder:
@@ -307,17 +374,20 @@ impl WorkspaceManager {
     /// (see `refresh_folders`), so a slow folder never holds up the list or
     /// another process's registry access.
     ///
-    /// This is the project catalog: the chat home is no project, so it and
-    /// the project that is only its own are left out.
+    /// This is the project catalog: the chat home and any folder inside it are
+    /// no project, so they and any project that is only theirs are left out.
     pub fn list(&self, current_workspace_id: Option<&str>) -> Result<WorkspaceListResponse> {
         let mut registry = self.read_registry_locked()?;
+        let chat_homes = self.chat_home_roots(&registry);
         let homes = registry
             .workspaces
             .iter()
-            .filter(|workspace| workspace.chat_home)
+            .filter(|workspace| is_chat_home_member(&chat_homes, workspace))
             .map(|workspace| workspace.project_id.clone())
             .collect::<HashSet<_>>();
-        registry.workspaces.retain(|workspace| !workspace.chat_home);
+        registry
+            .workspaces
+            .retain(|workspace| !is_chat_home_member(&chat_homes, workspace));
         registry.projects.retain(|project| {
             !homes.contains(&project.id)
                 || registry
@@ -908,6 +978,25 @@ impl WorkspaceManager {
             .and_then(|bytes| serde_json::from_slice::<ChatHomeMarks>(&bytes).ok())
             .map(|marks| marks.paths)
             .unwrap_or_default()
+    }
+
+    /// All chat home roots known from `chat-home.json` and `registry`.
+    fn chat_home_roots(&self, registry: &Registry) -> Vec<PathBuf> {
+        let mut roots = self.chat_homes();
+        for workspace in registry.workspaces.iter().filter(|w| w.chat_home) {
+            let path = PathBuf::from(&workspace.path);
+            if !roots.iter().any(|existing| same_path(existing, &path)) {
+                roots.push(path);
+            }
+        }
+        roots
+    }
+
+    /// The chat home strictly containing `path`, if any.
+    fn chat_home_containing(&self, registry: &Registry, path: &Path) -> Option<PathBuf> {
+        self.chat_home_roots(registry)
+            .into_iter()
+            .find(|home| is_inside_dir(home, path))
     }
 
     /// Name `path` in the marks file. Called with the registry lock held.
@@ -2079,6 +2168,49 @@ fn slug(value: &str) -> String {
 fn same_path(left: &Path, right: &Path) -> bool {
     dunce::canonicalize(left).unwrap_or_else(|_| left.to_path_buf())
         == dunce::canonicalize(right).unwrap_or_else(|_| right.to_path_buf())
+}
+
+fn same_component(left: std::path::Component<'_>, right: std::path::Component<'_>) -> bool {
+    if left == right {
+        return true;
+    }
+    #[cfg(any(target_os = "macos", windows))]
+    {
+        use std::path::Component;
+        if let (Component::Normal(a), Component::Normal(b)) = (left, right) {
+            return a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase();
+        }
+    }
+    false
+}
+
+/// Whether `path` is strictly inside `root` (a descendant directory, never
+/// `root` itself), following symlinks when the directories exist.
+#[must_use]
+pub fn is_inside_dir(root: &Path, path: &Path) -> bool {
+    let root = dunce::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let path = dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut root_parts = root.components();
+    let mut path_parts = path.components();
+    for expected in &mut root_parts {
+        let Some(actual) = path_parts.next() else {
+            return false;
+        };
+        if !same_component(expected, actual) {
+            return false;
+        }
+    }
+    path_parts.next().is_some()
+}
+
+fn is_chat_home_member(homes: &[PathBuf], workspace: &WorkspaceInfo) -> bool {
+    if workspace.chat_home {
+        return true;
+    }
+    let path = Path::new(&workspace.path);
+    homes
+        .iter()
+        .any(|home| same_path(home, path) || is_inside_dir(home, path))
 }
 
 fn io_error(error: impl std::fmt::Display) -> WorkspaceError {
@@ -4067,5 +4199,116 @@ mod tests {
                 .unwrap()
                 .join("relative-worktree")
         );
+    }
+
+    #[test]
+    fn a_folder_inside_the_chat_home_is_never_registered_or_listed_as_a_project() {
+        let fixture = Fixture::new();
+        let home = fixture.root.join("Chat folders");
+        let chat_dir = home.join("2026-12-08/chat-6532");
+        let sibling = fixture.root.join("Chat folders-other");
+        fs::create_dir_all(&chat_dir).unwrap();
+        fs::create_dir_all(&sibling).unwrap();
+
+        let registered_home = fixture.manager.register_chat_home(&home).unwrap();
+        assert!(registered_home.chat_home);
+        assert!(fixture.manager.is_inside_chat_home(&chat_dir).unwrap());
+        assert!(!fixture.manager.is_inside_chat_home(&home).unwrap());
+        assert!(!fixture.manager.is_inside_chat_home(&sibling).unwrap());
+
+        // Direct local and chat-home registration of a descendant are refused.
+        assert!(matches!(
+            fixture.manager.register_local(&chat_dir),
+            Err(WorkspaceError::Invalid(message)) if message.contains("inside the chat home")
+        ));
+        assert!(matches!(
+            fixture.manager.register_chat_home(&chat_dir),
+            Err(WorkspaceError::Invalid(message)) if message.contains("inside the chat home")
+        ));
+        // A symlink pointing into the chat home is refused too.
+        #[cfg(unix)]
+        {
+            let link = fixture.root.join("chat-link");
+            std::os::unix::fs::symlink(&chat_dir, &link).unwrap();
+            assert!(matches!(
+                fixture.manager.register_local(&link),
+                Err(WorkspaceError::Invalid(message)) if message.contains("inside the chat home")
+            ));
+        }
+        // A folder that already contains a registered project cannot become a chat home.
+        assert!(matches!(
+            fixture.manager.register_chat_home(&fixture.root),
+            Err(WorkspaceError::Invalid(message)) if message.contains("contains a project")
+        ));
+
+        // A sibling whose name starts with the same prefix is an ordinary folder.
+        let sibling_ws = fixture.manager.register_local(&sibling).unwrap();
+        assert!(!sibling_ws.chat_home);
+
+        // `register_existing` skips chat-home descendants without failing sibling folders.
+        let batch = fixture
+            .manager
+            .register_existing(&[sibling.clone(), chat_dir.clone()])
+            .unwrap();
+        assert_eq!(batch.workspaces.len(), 1);
+        assert_eq!(batch.workspaces[0].id, sibling_ws.id);
+
+        // `find_by_path` never registers an unknown directory.
+        let unknown = fixture.root.join("never-opened");
+        fs::create_dir_all(&unknown).unwrap();
+        assert!(fixture.manager.find_by_path(&unknown).unwrap().is_none());
+        assert!(
+            fixture
+                .manager
+                .registered()
+                .unwrap()
+                .iter()
+                .all(|w| !same_path(Path::new(&w.path), &unknown))
+        );
+
+        // An entry inside the chat home left in workspaces.json by an older
+        // build is excluded from catalog listings and registered_count.
+        let registry_path = fixture.root.join("data/workspaces.json");
+        let mut raw: serde_json::Value =
+            serde_json::from_slice(&fs::read(&registry_path).unwrap()).unwrap();
+        let canonical_chat = dunce::canonicalize(&chat_dir).unwrap();
+        raw["projects"].as_array_mut().unwrap().push(serde_json::json!({
+            "id": "legacy-chat-project",
+            "name": "chat-6532",
+            "root": canonical_chat.display().to_string(),
+            "git": false,
+            "createdAt": Utc::now(),
+        }));
+        raw["workspaces"].as_array_mut().unwrap().push(serde_json::json!({
+            "id": "legacy-chat-workspace",
+            "projectId": "legacy-chat-project",
+            "name": "chat-6532",
+            "path": canonical_chat.display().to_string(),
+            "kind": "local",
+            "managed": false,
+            "createdAt": Utc::now(),
+            "lastOpenedAt": Utc::now(),
+            "exists": true,
+            "chatHome": false,
+        }));
+        fs::write(&registry_path, serde_json::to_vec(&raw).unwrap()).unwrap();
+
+        let catalog = fixture.manager.list(None).unwrap();
+        assert!(
+            catalog
+                .workspaces
+                .iter()
+                .all(|w| w.id != "legacy-chat-workspace"),
+            "{catalog:?}"
+        );
+        assert!(
+            catalog
+                .projects
+                .iter()
+                .all(|p| p.id != "legacy-chat-project"),
+            "{catalog:?}"
+        );
+        // Only the fixture repository and sibling remain counted.
+        assert_eq!(fixture.manager.registered_count().unwrap(), 2);
     }
 }

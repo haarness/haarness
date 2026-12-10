@@ -182,7 +182,18 @@ struct Open {
     path: String,
 }
 #[utoipa::path(post, path="/v1/host/open", request_body=Open, responses((status=200, body=WorkspaceInfo)))]
-async fn open(State(gateway): State<Gateway>, Json(input): Json<Open>) -> Response {
+async fn open(
+    State(gateway): State<Gateway>,
+    connection: crate::request_origin::Connection,
+    headers: axum::http::HeaderMap,
+    Json(input): Json<Open>,
+) -> Response {
+    if let Err(refusal) = crate::api::guard(
+        crate::request_origin::sender(&connection, &headers).await,
+        haarness_core::HOST_PROJECT_REFUSAL,
+    ) {
+        return refusal.into_response();
+    }
     match gateway.host.open(input.path).await {
         Ok(value) => Json(value).into_response(),
         Err(error) => failure(error),
@@ -193,8 +204,16 @@ async fn open(State(gateway): State<Gateway>, Json(input): Json<Open>) -> Respon
 #[utoipa::path(delete,path="/v1/host/projects/{workspace_id}",operation_id="close_remote_project",params(("workspace_id"=String,Path,description="Workspace id: `workspaces[].id` from GET /v1/host/projects, not `projects[].id`")),responses((status=204)))]
 async fn close_project(
     State(gateway): State<Gateway>,
+    connection: crate::request_origin::Connection,
+    headers: axum::http::HeaderMap,
     Path(workspace_id): Path<String>,
 ) -> Response {
+    if let Err(refusal) = crate::api::guard(
+        crate::request_origin::sender(&connection, &headers).await,
+        haarness_core::HOST_PROJECT_REFUSAL,
+    ) {
+        return refusal.into_response();
+    }
     match gateway.host.close(workspace_id).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(error) => failure(error),
@@ -838,5 +857,88 @@ mod tests {
             2,
             "found again once, not in a loop"
         );
+    }
+
+    #[tokio::test]
+    async fn host_open_and_close_refuse_agent_and_unknown_senders() {
+        use axum::extract::ConnectInfo;
+        use haarness_core::process_tree::Peer;
+
+        let host = Arc::new(Busy {
+            upstream: "http://127.0.0.1:1".into(),
+            kind: std::sync::Mutex::new(ProjectBusy::OtherBuild),
+            closed: std::sync::Mutex::new(Vec::new()),
+        });
+        let router = routes(host.clone(), tokio_util::sync::CancellationToken::new());
+        let addr: std::net::SocketAddr = "127.0.0.1:45678".parse().unwrap();
+
+        let call = |method: &str, uri: &str, body: &str, peer: Peer| {
+            let router = router.clone();
+            let method = method.to_owned();
+            let uri = uri.to_owned();
+            let body = body.to_owned();
+            async move {
+                let mut req = axum::http::Request::builder()
+                    .method(method.as_str())
+                    .uri(&uri)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap();
+                req.extensions_mut()
+                    .insert(ConnectInfo(crate::request_origin::Client::known(addr, peer)));
+                let response = router.oneshot(req).await.unwrap();
+                let status = response.status();
+                let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+                let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
+                (status, json)
+            }
+        };
+
+        let agent = Peer::Program {
+            inside: true,
+            agent: true,
+        };
+        let (status, body) = call("POST", "/v1/host/open", r#"{"path":"/tmp/x"}"#, agent).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(
+            body["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains(haarness_core::HOST_PROJECT_REFUSAL),
+            "{body}"
+        );
+        let (status, body) = call("DELETE", "/v1/host/projects/w1", "", agent).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(
+            body["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains(haarness_core::HOST_PROJECT_REFUSAL),
+            "{body}"
+        );
+        assert!(host.closed.lock().unwrap().is_empty());
+
+        let (status, body) = call(
+            "POST",
+            "/v1/host/open",
+            r#"{"path":"/tmp/x"}"#,
+            Peer::Unknown,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["code"], "unknown_sender");
+
+        // A person's terminal inside Haarness and remote hosts still work.
+        for allowed in [
+            Peer::Elsewhere,
+            Peer::Program {
+                inside: true,
+                agent: false,
+            },
+        ] {
+            let (status, _) = call("DELETE", "/v1/host/projects/w1", "", allowed).await;
+            assert_eq!(status, StatusCode::NO_CONTENT);
+        }
+        assert_eq!(*host.closed.lock().unwrap(), ["w1", "w1"]);
     }
 }

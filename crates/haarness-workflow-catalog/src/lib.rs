@@ -301,6 +301,17 @@ impl WorkflowCatalog {
     /// absolute path's lexical ordering.
     #[must_use]
     pub fn for_workspace(workspace: &Path) -> Self {
+        Self::for_workspace_with_config_dir(workspace, None)
+    }
+
+    /// Discover workflows for `workspace`, using `global_config` as the global
+    /// configuration folder when given (for `--data-dir` invocations that do
+    /// not export `HAARNESS_DATA_DIR`), otherwise reading the environment.
+    #[must_use]
+    pub fn for_workspace_with_config_dir(
+        workspace: &Path,
+        global_config: Option<&Path>,
+    ) -> Self {
         let mut roots = Vec::new();
         // Match Haarness project-config discovery when Haarness starts in a
         // repository subdirectory: the nearest directory wins, then each
@@ -314,7 +325,10 @@ impl WorkflowCatalog {
             ]);
         }
 
-        if let Some(config) = global_config_dir(&|name| std::env::var_os(name)) {
+        if let Some(config) = global_config
+            .map(Path::to_path_buf)
+            .or_else(|| global_config_dir(&|name| std::env::var_os(name)))
+        {
             roots.push(WorkflowRoot::global(config.join("workflows"), false));
         }
 

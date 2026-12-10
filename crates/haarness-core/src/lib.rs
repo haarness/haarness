@@ -179,6 +179,11 @@ pub const TUNNEL_REFUSAL: &str = "A browser here cannot open Haarness's own serv
 /// runs for an agent: what runs in a terminal counts as a person's.
 pub const TERMINAL_REFUSAL: &str = "Only you can open or use a terminal here. This request came from a program Haarness started, such as an agent's command or a hook.";
 
+/// Why the host gateway refuses to open or close a project for a program that
+/// runs for an agent: opening registers the folder as a project and starts its
+/// server, and closing removes it from remote access.
+pub const HOST_PROJECT_REFUSAL: &str = "Only you can open or close a project on this computer. This request came from a program Haarness started, such as an agent's command or a hook, so nothing changed.";
+
 /// The variable that names the chat an agent's shell command runs for. The
 /// shell tool sets it for each command the agent runs (see
 /// [`ExecutionSettings::person_shell`]); the other processes the server

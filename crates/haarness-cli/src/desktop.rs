@@ -70,7 +70,13 @@ enum Request {
     },
 }
 
-pub async fn run(paths: &Paths, workspace: &Path, trust: bool) -> Result<()> {
+pub async fn run(
+    base_paths: &Paths,
+    workspace: &Path,
+    chat_home_flag: bool,
+    disable_project_config: bool,
+    for_agent: bool,
+) -> Result<()> {
     // Typed at a terminal, `haarness desktop` opens Haarness Desktop. Desktop
     // itself runs it with a request on standard input, which never is one.
     if std::io::stdin().is_terminal() {
@@ -80,7 +86,53 @@ pub async fn run(paths: &Paths, workspace: &Path, trust: bool) -> Result<()> {
     std::io::stdin().take(LIMIT + 1).read_to_end(&mut bytes)?;
     ensure!(bytes.len() as u64 <= LIMIT, "Desktop request exceeds 4 MiB");
     let request: Request = serde_json::from_slice(&bytes).context("Invalid desktop request")?;
-    let output = execute(paths, workspace, trust, request).await?;
+    let manager = base_paths.workspace_manager()?;
+    let live_agent = for_agent && super::targets_live_registry(base_paths, false);
+    let (paths, trust) = match &request {
+        Request::Connect => {
+            let current = super::register_workspace(
+                base_paths,
+                workspace,
+                chat_home_flag,
+                for_agent,
+                false,
+            )?;
+            let chat_home = current.chat_home;
+            let migrate_legacy = !chat_home && manager.registered_count()? == 1;
+            let scoped = base_paths.scoped(&current.id, migrate_legacy)?;
+            (scoped, !(disable_project_config || chat_home))
+        }
+        Request::Projects { directories } | Request::Register { directories } => {
+            if live_agent {
+                for directory in directories {
+                    if directory.is_dir() && manager.find_by_path(directory)?.is_none() {
+                        bail!("{}", super::project_registration_refused(directory));
+                    }
+                }
+            }
+            let existing = manager.find_by_path(workspace)?;
+            let chat_home = chat_home_flag
+                || existing.as_ref().is_some_and(|w| w.chat_home)
+                || manager.is_inside_chat_home(workspace)?;
+            let scoped = match &existing {
+                Some(existing) => base_paths.scoped(&existing.id, false)?,
+                None => base_paths.clone(),
+            };
+            (scoped, !(disable_project_config || chat_home))
+        }
+        _ => {
+            let existing = manager.find_by_path(workspace)?;
+            let chat_home = chat_home_flag
+                || existing.as_ref().is_some_and(|w| w.chat_home)
+                || manager.is_inside_chat_home(workspace)?;
+            let scoped = match &existing {
+                Some(existing) => base_paths.scoped(&existing.id, false)?,
+                None => base_paths.clone(),
+            };
+            (scoped, !(disable_project_config || chat_home))
+        }
+    };
+    let output = execute(&paths, workspace, trust, request).await?;
     println!("{}", serde_json::to_string(&output)?);
     Ok(())
 }
@@ -94,6 +146,18 @@ async fn execute(paths: &Paths, workspace: &Path, trust: bool, request: Request)
             // before instead of holding the request, and registered by a
             // detached copy of this command that can wait for it.
             let mut registered = manager.register_existing(&directories)?;
+            // If a pre-workspace database still sits at the data root and this
+            // call registered the first real project (never the chat home),
+            // move that database into that first project now.
+            if paths.data.join("haarness.db").exists()
+                && manager.registered_count()? == 1
+                && let Some(first) = registered
+                    .workspaces
+                    .iter()
+                    .find(|workspace| !workspace.chat_home)
+            {
+                let _ = paths.scoped(&first.id, true)?;
+            }
             let project_ids: std::collections::HashSet<_> = registered
                 .workspaces
                 .iter()

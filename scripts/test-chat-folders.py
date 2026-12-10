@@ -348,6 +348,12 @@ try:
         assert refused.returncode != 0 and 'chat home must be a folder of its own' in refused.stderr, refused
     passed('--chat-home refuses a project or a Git repository')
 
+    # A chat's own folder inside the chat home is never registered as a project.
+    refused = subprocess.run([binary, '--workspace', first['directory'], 'desktop'],
+                             input='{"action":"connect"}', env=env, text=True, capture_output=True, timeout=60)
+    assert refused.returncode != 0 and 'inside the chat home' in refused.stderr, refused
+    passed('a chat folder inside the chat home cannot be registered as a project')
+
     # The chat home inside a Git repository whose .gitignore leaves everything out (a home folder
     # kept in Git): what a chat writes is still in its Undo checkpoints, its searches and @ mentions.
     subprocess.run(['git', 'init', '-q', str(root / 'app')], check=True, capture_output=True, env=env)

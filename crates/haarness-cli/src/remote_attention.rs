@@ -42,7 +42,7 @@ use reqwest::Url;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     collections::{HashMap, HashSet},
-    path::Path,
+    path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
 };
@@ -696,9 +696,11 @@ impl Projects {
         let paths = self.paths.clone();
         let servers = servers.to_vec();
         self.job = Some(tokio::task::spawn_blocking(move || {
-            let workspaces = paths.workspace_manager()?.registered()?;
+            let manager = paths.workspace_manager()?;
+            let workspaces = manager.registered()?;
+            let chat_homes = manager.chat_home_paths()?;
             let hidden = super::remote::hidden_projects(&paths)?;
-            Ok(reachable(servers, &workspaces, &hidden))
+            Ok(reachable(servers, &workspaces, &chat_homes, &hidden))
         }));
     }
 
@@ -738,14 +740,28 @@ impl Project {
 /// The live servers Cloud can reach, each with the project it routes to: a
 /// registered workspace (a record's folder is its workspace id) that is not
 /// closed for remote access and that the server really serves. The chat
-/// home is no project: its chats stay on this computer.
-fn reachable(servers: Vec<Server>, workspaces: &[WorkspaceInfo], hidden: &HashSet<String>) -> Live {
+/// home and any folder inside it are no project: their chats stay on this computer.
+fn reachable(
+    servers: Vec<Server>,
+    workspaces: &[WorkspaceInfo],
+    chat_homes: &[PathBuf],
+    hidden: &HashSet<String>,
+) -> Live {
+    let mut homes: Vec<PathBuf> = chat_homes.to_vec();
+    for workspace in workspaces.iter().filter(|workspace| workspace.chat_home) {
+        homes.push(PathBuf::from(&workspace.path));
+    }
     servers
         .into_iter()
         .filter_map(|server| {
             let folder = server.record.file.parent()?.file_name()?.to_str()?;
             let workspace = workspaces.iter().find(|workspace| {
-                workspace.id == folder && !workspace.chat_home && !hidden.contains(&workspace.id)
+                workspace.id == folder
+                    && !workspace.chat_home
+                    && !hidden.contains(&workspace.id)
+                    && !homes.iter().any(|home| {
+                        haarness_workspaces::is_inside_dir(home, Path::new(&workspace.path))
+                    })
             })?;
             let same_folder = comparable_workspace(Path::new(&workspace.path))
                 == comparable_workspace(Path::new(&server.workspace));
@@ -3149,6 +3165,8 @@ mod tests {
                 }),
             }
         };
+        let chat_subfolder = home.join("2026-12-08/chat-6532");
+        std::fs::create_dir_all(&chat_subfolder).unwrap();
         let workspaces = [
             workspace("wa", &a),
             workspace("wb", &b),
@@ -3157,6 +3175,8 @@ mod tests {
                 chat_home: true,
                 ..workspace("wh", &home)
             },
+            // A folder inside the chat home left in the registry by an older build.
+            workspace("wchat", &chat_subfolder),
         ];
         let hidden = HashSet::from(["wb".to_owned()]);
         let live = reachable(
@@ -3169,8 +3189,11 @@ mod tests {
                 server("wz", &c),
                 // The chat home's own server.
                 server("wh", &home),
+                // A server in a folder inside the chat home.
+                server("wchat", &chat_subfolder),
             ],
             &workspaces,
+            &[],
             &hidden,
         );
         let found: Vec<_> = live

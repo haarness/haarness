@@ -198,13 +198,7 @@ fn serves(pid: u32) -> bool {
 /// The ports the runtime records in `cache` give for the server `pid`.
 #[cfg(unix)]
 fn recorded_ports(cache: &Path, pid: u32) -> Vec<u16> {
-    let projects = std::fs::read_dir(cache.join("workspaces"))
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|entry| entry.path().join("runtime.json"));
-    std::iter::once(cache.join("runtime.json"))
-        .chain(projects)
+    runtime_record_files(cache)
         .filter_map(|file| {
             let record: serde_json::Value =
                 serde_json::from_slice(&std::fs::read(file).ok()?).ok()?;
@@ -214,6 +208,31 @@ fn recorded_ports(cache: &Path, pid: u32) -> Vec<u16> {
             url::Url::parse(record["url"].as_str()?)
                 .ok()?
                 .port_or_known_default()
+        })
+        .collect()
+}
+
+/// Every `runtime.json` path under `cache` (top-level and per-workspace).
+#[cfg(unix)]
+fn runtime_record_files(cache: &Path) -> impl Iterator<Item = std::path::PathBuf> {
+    let projects = std::fs::read_dir(cache.join("workspaces"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path().join("runtime.json"));
+    std::iter::once(cache.join("runtime.json")).chain(projects)
+}
+
+/// Every server PID recorded in `cache`'s `runtime.json` files (excluding this process).
+#[cfg(unix)]
+fn recorded_pids(cache: &Path) -> BTreeSet<u32> {
+    let own = std::process::id();
+    runtime_record_files(cache)
+        .filter_map(|file| {
+            let record: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(file).ok()?).ok()?;
+            let pid = u32::try_from(record["pid"].as_u64()?).ok()?;
+            (pid > 1 && pid != own).then_some(pid)
         })
         .collect()
 }
@@ -337,6 +356,79 @@ pub fn parent_for_agent() -> bool {
     {
         false
     }
+}
+
+/// Whether this process (or its parent, when `from_parent` is true) runs below
+/// a Haarness server whose runtime record lives in `cache`. Used to distinguish
+/// an agent command targeting the live Haarness data folder from one running
+/// against a fresh isolated `--data-dir`. An unreadable process table counts as
+/// below (fail closed).
+#[must_use]
+pub fn below_server_in_cache(cache: &std::path::Path, from_parent: bool) -> bool {
+    #[cfg(unix)]
+    {
+        let pids = recorded_pids(cache);
+        if pids.is_empty() {
+            return false;
+        }
+        let Some(rows) = table() else {
+            return true;
+        };
+        let start = if from_parent {
+            std::os::unix::process::parent_id()
+        } else {
+            std::process::id()
+        };
+        below_pids(&rows, start, from_parent, &pids)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (cache, from_parent);
+        false
+    }
+}
+
+/// Whether `start` (inclusive when `include_start` is true) or the leader of
+/// any process group along its ancestry has a PID in `targets` among itself or
+/// its ancestors.
+#[cfg(unix)]
+fn below_pids(rows: &[Process], start: u32, include_start: bool, targets: &BTreeSet<u32>) -> bool {
+    let row = |pid: u32| rows.iter().find(|row| row.pid == pid);
+    let ancestor_matches = |pid: u32, check_self: bool| -> bool {
+        let mut current = if check_self {
+            row(pid)
+        } else {
+            row(pid).and_then(|process| row(process.parent))
+        };
+        for _ in 0..128 {
+            let Some(process) = current.filter(|process| process.pid > 1) else {
+                return false;
+            };
+            if targets.contains(&process.pid) {
+                return true;
+            }
+            current = row(process.parent);
+        }
+        false
+    };
+    if ancestor_matches(start, include_start) {
+        return true;
+    }
+    let mut current = row(start);
+    for _ in 0..128 {
+        let Some(process) = current.filter(|process| process.pid > 1) else {
+            return false;
+        };
+        if let Ok(leader) = u32::try_from(process.group)
+            && leader > 1
+            && leader != start
+            && ancestor_matches(leader, true)
+        {
+            return true;
+        }
+        current = row(process.parent);
+    }
+    false
 }
 
 /// Whether an agent's command runs here: the shell tool names the chat it runs for.
@@ -1451,5 +1543,60 @@ mod tests {
                 }
             )
         );
+    }
+
+    #[test]
+    fn below_pids_matches_ancestors_and_group_leaders_but_not_siblings() {
+        let rows = vec![
+            Process {
+                pid: 100,
+                parent: 1,
+                group: 100,
+                session_leader: true,
+                tty: false,
+                program: "haarness".into(),
+            },
+            Process {
+                pid: 200,
+                parent: 100,
+                group: 200,
+                session_leader: false,
+                tty: false,
+                program: "sh".into(),
+            },
+            Process {
+                pid: 201,
+                parent: 200,
+                group: 200,
+                session_leader: false,
+                tty: false,
+                program: "haarness".into(),
+            },
+            // Reparented child still in process group led by 200 (child of server 100).
+            Process {
+                pid: 202,
+                parent: 1,
+                group: 200,
+                session_leader: false,
+                tty: false,
+                program: "haarness".into(),
+            },
+            // Unrelated sibling server in another isolated data dir.
+            Process {
+                pid: 300,
+                parent: 1,
+                group: 300,
+                session_leader: true,
+                tty: false,
+                program: "haarness".into(),
+            },
+        ];
+        let live_server = BTreeSet::from([100]);
+        let sibling_server = BTreeSet::from([300]);
+        assert!(below_pids(&rows, 201, false, &live_server));
+        assert!(below_pids(&rows, 202, false, &live_server));
+        assert!(!below_pids(&rows, 201, false, &sibling_server));
+        assert!(!below_pids(&rows, 100, false, &live_server));
+        assert!(below_pids(&rows, 100, true, &live_server));
     }
 }
