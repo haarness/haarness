@@ -56,6 +56,7 @@ const CATALOG: &[(&str, &[CatalogEntry])] = &[
     (
         "openai",
         &[
+            entry("gpt-6.3-astra", 1_050_000, 128_000, None),
             entry("gpt-6.2-astra", 1_050_000, 128_000, None),
             entry("gpt-6.2-sol", 1_050_000, 128_000, None),
             entry("gpt-6.1-terra", 1_050_000, 128_000, None),
@@ -705,7 +706,8 @@ mod tests {
             ("anthropic", "claude-opus-5-5", 4.0, 20.0),
             ("anthropic", "claude-sonnet-5-5", 2.0, 10.0),
             ("anthropic", "claude-haiku-5-5", 0.1, 0.5),
-            ("openai", "gpt-5.6-sol", 4.0, 20.0),
+            ("openai", "gpt-5.6-sol", 5.0, 30.0),
+            ("openai", "gpt-6.3-astra", 8.0, 40.0),
             ("anthropic", "claude-fable-5-1", 10.0, 50.0),
             ("openai", "gpt-6.1-sol", 2.0, 10.0),
             ("openai", "gpt-6-sol", 2.0, 10.0),
@@ -867,9 +869,9 @@ mod tests {
     fn reviewed_table_matches_ids_aliases_and_snapshots_only() {
         let input = |provider: &str, model: &str| pricing(provider, model).map(|price| price.input);
         // Aliases and dated snapshots of a listed model.
-        assert_eq!(input("openai", "gpt-5.6"), Some(4.0));
+        assert_eq!(input("openai", "gpt-5.6"), Some(5.0));
         assert_eq!(input("gemini", "gemini-3.1-flash-lite-preview"), Some(0.25));
-        assert_eq!(input("openai", "gpt-5.6-sol-2026-09-01"), Some(4.0));
+        assert_eq!(input("openai", "gpt-5.6-sol-2026-09-01"), Some(5.0));
         assert_eq!(input("anthropic", "claude-haiku-4-5-20251001"), Some(1.0));
         assert_eq!(input("bedrock", "anthropic/claude-sonnet-4.5"), Some(3.0));
         // A different model that merely starts like a listed one is not it.

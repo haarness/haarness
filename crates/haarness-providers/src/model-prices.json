@@ -2,6 +2,22 @@
   "comment": "Haarness's reviewed model prices, USD per million tokens, each checked against the provider's own price page on the date given. Cloud bills a listed model at these prices; any other model is priced from OpenRouter's catalogue. The app embeds an identical copy (crates/haarness-providers/src/model-prices.json in the haarness repo). cache_write is the 5-minute write price, or the input price where the provider charges nothing extra; long_context applies to a whole request whose prompt is over above_input_tokens. changes schedules a provider's announced price changes: each lists every rate billed from 00:00 UTC on its from date, long_context included (a change without one ends the tier), and the latest change whose date has come replaces the entry's own rates. Re-check entries by hand: scripts/check-model-prices.py in the haarness repo lists differences from OpenRouter and entries due for a check.",
   "models": [
     {
+      "id": "openai/gpt-6.3-astra",
+      "input": "8",
+      "output": "40",
+      "cache_read": "0.4",
+      "cache_write": "10",
+      "long_context": {
+        "above_input_tokens": 272000,
+        "input": "16",
+        "output": "60",
+        "cache_read": "0.8",
+        "cache_write": "20"
+      },
+      "source": "https://developers.openai.com/api/docs/pricing",
+      "checked": "2026-12-13"
+    },
+    {
       "id": "openai/gpt-6.2-astra",
       "input": "8",
       "output": "40",
@@ -15,7 +31,7 @@
         "cache_write": "20"
       },
       "source": "https://developers.openai.com/api/docs/pricing",
-      "checked": "2026-11-19"
+      "checked": "2026-12-13"
     },
     {
       "id": "openai/gpt-6.2-sol",
@@ -31,7 +47,7 @@
         "cache_write": "5"
       },
       "source": "https://developers.openai.com/api/docs/pricing",
-      "checked": "2026-11-19"
+      "checked": "2026-12-13"
     },
     {
       "id": "openai/gpt-6-astra",
@@ -47,7 +63,7 @@
         "cache_write": "25"
       },
       "source": "https://developers.openai.com/api/docs/pricing",
-      "checked": "2026-10-10"
+      "checked": "2026-12-13"
     },
     {
       "id": "openai/gpt-6.1-sol",
@@ -63,7 +79,7 @@
         "cache_write": "5"
       },
       "source": "https://developers.openai.com/api/docs/pricing",
-      "checked": "2026-10-10"
+      "checked": "2026-12-13"
     },
     {
       "id": "openai/gpt-6.1-terra",
@@ -79,7 +95,7 @@
         "cache_write": "2.5"
       },
       "source": "https://developers.openai.com/api/docs/pricing",
-      "checked": "2026-11-19"
+      "checked": "2026-12-13"
     },
     {
       "id": "openai/gpt-6-sol",
@@ -95,7 +111,7 @@
         "cache_write": "5"
       },
       "source": "https://developers.openai.com/api/docs/pricing",
-      "checked": "2026-10-10"
+      "checked": "2026-12-13"
     },
     {
       "id": "openai/gpt-6-luna",
@@ -111,27 +127,27 @@
         "cache_write": "0.25"
       },
       "source": "https://developers.openai.com/api/docs/pricing",
-      "checked": "2026-10-10"
+      "checked": "2026-12-13"
     },
     {
       "id": "openai/gpt-5.6-sol",
-      "input": "4",
-      "output": "20",
-      "cache_read": "0.4",
-      "cache_write": "5",
+      "input": "5",
+      "output": "30",
+      "cache_read": "0.5",
+      "cache_write": "6.25",
       "long_context": {
         "above_input_tokens": 272000,
-        "input": "8",
-        "output": "30",
-        "cache_read": "0.8",
-        "cache_write": "10"
+        "input": "10",
+        "output": "45",
+        "cache_read": "1",
+        "cache_write": "12.5"
       },
       "aliases": [
         "openai/gpt-5.6"
       ],
       "source": "https://developers.openai.com/api/docs/pricing",
-      "checked": "2026-10-10",
-      "note": "Promotional price, at least through 2026-11-21; OpenRouter listed $2/$10."
+      "checked": "2026-12-13",
+      "note": "The promotional $4/$20 ended after 2026-11-21. OpenRouter lists $5.50/$33, a tenth above OpenAI's page."
     },
     {
       "id": "openai/gpt-5.6-terra",
@@ -147,7 +163,7 @@
         "cache_write": "5"
       },
       "source": "https://developers.openai.com/api/docs/pricing",
-      "checked": "2026-10-10"
+      "checked": "2026-12-13"
     },
     {
       "id": "openai/gpt-5.6-luna",
@@ -163,7 +179,7 @@
         "cache_write": "0.5"
       },
       "source": "https://developers.openai.com/api/docs/pricing",
-      "checked": "2026-10-10"
+      "checked": "2026-12-13"
     },
     {
       "id": "openai/gpt-5.5",
