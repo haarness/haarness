@@ -507,8 +507,16 @@ impl ModelProvider for AnthropicProvider {
                 });
             }
         } else {
+            // These models give structured output through a forced tool call,
+            // and Anthropic refuses thinking beside one ("Thinking may not be
+            // enabled when tool_choice forces tool use"): every structured
+            // answer of Claude Haiku 4.5, Opus 4.5 and earlier failed, at any
+            // level, so that request goes without thinking. `none` turns
+            // thinking off as it does for every other provider.
+            let forced_tool = body.get("tool_choice").is_some();
             match request.reasoning_effort.as_deref() {
-                Some("minimal") | None => {}
+                _ if forced_tool => {}
+                Some("none" | "minimal") | None => {}
                 Some(effort) => {
                     let budget: u64 = match effort {
                         "low" => 4096,
@@ -2276,15 +2284,48 @@ pub(crate) mod tests {
         assert!(events.into_iter().any(
             |event| matches!(event.unwrap(), ProviderEvent::StructuredOutput(value) if value == json!({"count": 3}))
         ));
+        {
+            let requests = state.0.lock();
+            assert_eq!(requests[0]["tool_choice"]["type"], "any");
+            let tool = requests[0]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|tool| tool["name"] == "StructuredOutput")
+                .unwrap();
+            assert_eq!(tool["input_schema"]["required"][0], "count");
+        }
+
+        // With a reasoning level, the forced call still goes without thinking,
+        // which Anthropic refuses beside it; `none` alone asks for none either.
+        for effort in ["high", "low", "none"] {
+            let mut stream = provider
+                .stream(
+                    ProviderRequest {
+                        model: "claude-test".into(),
+                        system: "test".into(),
+                        messages: vec![ProviderMessage::Text {
+                            role: "user".into(),
+                            content: "count".into(),
+                        }],
+                        tools: Vec::new(),
+                        reasoning_effort: Some(effort.into()),
+                        parameters: haarness_core::RequestParameters::default(),
+                        output_schema: Some(
+                            json!({"type":"object","properties":{"count":{"type":"integer"}}}),
+                        ),
+                    },
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap();
+            let _ = stream.by_ref().collect::<Vec<_>>().await;
+        }
         let requests = state.0.lock();
-        assert_eq!(requests[0]["tool_choice"]["type"], "any");
-        let tool = requests[0]["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|tool| tool["name"] == "StructuredOutput")
-            .unwrap();
-        assert_eq!(tool["input_schema"]["required"][0], "count");
+        for request in &requests[1..] {
+            assert_eq!(request["tool_choice"]["type"], "any");
+            assert!(request.get("thinking").is_none(), "{request}");
+        }
     }
 
     /// Claude answers HTTP 400 for the whole request when one tool's root
