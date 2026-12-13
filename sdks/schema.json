@@ -5799,6 +5799,13 @@
             "description": "The client shows the chat's background work and follows it up\n(Desktop, the terminal UI, the phone and web apps): an agent's shell\ncommand in the turn that starts, and in the turns its background\nresults start, moves to the background after\n`execution.shell_move_after_ms` instead of holding the reply. Without\nit a command stays in the foreground until it ends or reaches its\ndeadline, as before, and one the agent starts in the background stops\nat `execution.shell_timeout_ms` (`background-commands.v1`).",
             "type": "boolean"
           },
+          "instructions": {
+            "description": "The client's own instructions for this turn, added to the end of the\nsystem prompt after the project's and the person's: an editor's ACP\nsession sends what it was opened with (`_meta.systemPrompt`) with\neach prompt. They reach the chat's own requests, not its subagents',\nand a client sends the same text each turn to keep the prompt cached.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "model": {
             "type": [
               "string",

@@ -319,7 +319,11 @@ async fn serves_editor_session_tools_permissions_and_durable_reload_over_acp() {
     .await;
     let mut replayed = Vec::new();
     let loaded = receive_response(&mut lines, &mut stdin, 5, &mut replayed).await;
-    assert_eq!(loaded["result"], json!({}));
+    // A load answers with the session's options, the chat's model current.
+    assert_eq!(
+        loaded["result"]["configOptions"][0]["currentValue"], "echo/echo-1",
+        "{loaded}"
+    );
     assert!(
         replayed
             .iter()
@@ -2645,7 +2649,7 @@ async fn edits_reach_the_editor_as_diffs_at_the_files_they_change() {
     .await;
     let mut replayed = Vec::new();
     let loaded = receive_response(&mut lines, &mut stdin, 6, &mut replayed).await;
-    assert_eq!(loaded["result"], json!({}), "{replayed:?}");
+    assert!(loaded.get("error").is_none(), "{loaded} {replayed:?}");
     let updates = replayed
         .iter()
         .map(|message| &message["params"]["update"])
@@ -2789,7 +2793,10 @@ async fn a_prompt_and_a_load_report_how_full_the_context_is() {
     .await;
     let mut replayed = Vec::new();
     let loaded = receive_response(&mut lines, &mut stdin, 4, &mut replayed).await;
-    assert_eq!(loaded["result"], json!({}), "{replayed:?}");
+    assert_eq!(
+        loaded["result"]["configOptions"][0]["currentValue"], "meter/meter-1",
+        "{loaded} {replayed:?}"
+    );
     let last = replayed.last().map(|message| &message["params"]["update"]);
     assert_eq!(
         last.map(|update| &update["sessionUpdate"]),
@@ -2802,6 +2809,200 @@ async fn a_prompt_and_a_load_report_how_full_the_context_is() {
         "{last}"
     );
     assert_eq!(last["size"], 200_000);
+
+    drop(stdin);
+    let _ = child.wait().await;
+    server.stop().await;
+    endpoint.abort();
+}
+
+/// What an editor asks of a session reaches the model: `_meta.systemPrompt`
+/// joins the system prompt, `_meta.haarness.tools` takes tools away, and the
+/// model chosen with `session/set_config_option` answers. Tool calls name
+/// their tool, and the usage update the model.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_meta_and_config_options_shape_what_the_model_is_sent() {
+    let bodies: std::sync::Arc<std::sync::Mutex<Vec<Value>>> = std::sync::Arc::default();
+    let seen = bodies.clone();
+    let app = axum::Router::new().route(
+        "/v1/chat/completions",
+        axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+            let seen = seen.clone();
+            async move {
+                // The first request reads a file; the one after its result answers.
+                let first = {
+                    let mut seen = seen.lock().unwrap();
+                    seen.push(body);
+                    seen.len() == 1
+                };
+                let stream = if first {
+                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"notes.txt\\\"}\"}}]}}]}\n\n\
+                     data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":900,\"completion_tokens\":5}}\n\n\
+                     data: [DONE]\n\n"
+                } else {
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"read it\"}}]}\n\n\
+                     data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":950,\"completion_tokens\":3}}\n\n\
+                     data: [DONE]\n\n"
+                };
+                ([(axum::http::header::CONTENT_TYPE, "text/event-stream")], stream)
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind the model endpoint");
+    let port = listener.local_addr().expect("endpoint address").port();
+    let endpoint = tokio::spawn(async move { axum::serve(listener, app).await });
+
+    let directory = TestDirectory::new();
+    let workspace = directory.0.join("workspace");
+    let data = directory.0.join("data");
+    let home = directory.0.join("home");
+    std::fs::create_dir_all(workspace.join(".haarness")).expect("create ACP workspace config");
+    std::fs::write(workspace.join("notes.txt"), "remember the milk\n").expect("write a file");
+    std::fs::write(
+        workspace.join(".haarness/config.toml"),
+        format!(
+            "[providers.meter]\nprotocol = \"openai-chat-completions\"\nname = \"Meter\"\n\
+             base_url = \"http://127.0.0.1:{port}/v1\"\nrequires_auth = false\n\
+             models = [\"meter-1\", \"meter-2\"]\ncontext_window = 200000\n\
+             [permissions]\nread = \"allow\"\n"
+        ),
+    )
+    .expect("configure the metered provider");
+    std::fs::create_dir_all(&home).expect("create isolated ACP home");
+    let mut server = DaemonGuard::new(workspace.clone(), data.clone(), home.clone());
+    let mut command = base_command(&workspace, &data, &home);
+    command
+        .arg("acp")
+        .arg("-m")
+        .arg("meter/meter-1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .kill_on_drop(true);
+    let mut child = command.spawn().expect("launch Haarness ACP agent");
+    let mut stdin = child.stdin.take().expect("ACP stdin");
+    let mut lines = BufReader::new(child.stdout.take().expect("ACP stdout")).lines();
+    send(
+        &mut stdin,
+        json!({"jsonrpc":"2.0", "id":1, "method":"initialize",
+               "params":{"protocolVersion":1, "clientCapabilities":{}}}),
+    )
+    .await;
+    assert_eq!(receive(&mut lines).await["id"], 1);
+    send(
+        &mut stdin,
+        json!({"jsonrpc":"2.0", "id":2, "method":"session/new",
+               "params":{"cwd":workspace, "mcpServers":[],
+                         "_meta":{"systemPrompt":{"append":"Sign every answer with -- the builder."},
+                                  "haarness":{"tools":{"bash":false}}}}}),
+    )
+    .await;
+    let created = receive(&mut lines).await;
+    let session = created["result"]["sessionId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("ACP session id: {created}"))
+        .to_owned();
+    let options = &created["result"]["configOptions"];
+    assert_eq!(options[0]["id"], "model", "{created}");
+    assert_eq!(options[0]["currentValue"], "meter/meter-1");
+    let meter = options[0]["options"]
+        .as_array()
+        .and_then(|groups| groups.iter().find(|group| group["group"] == "meter"))
+        .unwrap_or_else(|| panic!("no Meter group: {created}"));
+    assert_eq!(
+        meter["options"],
+        json!([{"value":"meter/meter-1","name":"meter-1"},{"value":"meter/meter-2","name":"meter-2"}])
+    );
+    let mode = options
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|option| option["id"] == "mode")
+        .unwrap_or_else(|| panic!("no mode option: {created}"));
+    assert_eq!(mode["currentValue"], "auto");
+
+    // Another model, then review mode; a model no provider lists is refused.
+    send(
+        &mut stdin,
+        json!({"jsonrpc":"2.0", "id":3, "method":"session/set_config_option",
+               "params":{"sessionId":session, "configId":"model", "value":"meter/meter-2"}}),
+    )
+    .await;
+    let changed = receive(&mut lines).await;
+    assert_eq!(
+        changed["result"]["configOptions"][0]["currentValue"], "meter/meter-2",
+        "{changed}"
+    );
+    send(
+        &mut stdin,
+        json!({"jsonrpc":"2.0", "id":4, "method":"session/set_config_option",
+               "params":{"sessionId":session, "configId":"mode", "value":"review"}}),
+    )
+    .await;
+    let changed = receive(&mut lines).await;
+    let mode = changed["result"]["configOptions"]
+        .as_array()
+        .and_then(|options| options.iter().find(|option| option["id"] == "mode"))
+        .unwrap_or_else(|| panic!("no mode option: {changed}"));
+    assert_eq!(mode["currentValue"], "review");
+    send(
+        &mut stdin,
+        json!({"jsonrpc":"2.0", "id":5, "method":"session/set_config_option",
+               "params":{"sessionId":session, "configId":"model", "value":"meter/meter-9"}}),
+    )
+    .await;
+    let refused = receive(&mut lines).await;
+    assert_eq!(refused["error"]["code"], -32602, "{refused}");
+
+    send(
+        &mut stdin,
+        json!({"jsonrpc":"2.0", "id":6, "method":"session/prompt",
+               "params":{"sessionId":session,
+                         "prompt":[{"type":"text", "text":"What do my notes say?"}]}}),
+    )
+    .await;
+    let mut messages = Vec::new();
+    let response = receive_response(&mut lines, &mut stdin, 6, &mut messages).await;
+    assert_eq!(response["result"]["stopReason"], "end_turn", "{messages:?}");
+    let call = messages
+        .iter()
+        .map(|message| &message["params"]["update"])
+        .find(|update| update["sessionUpdate"] == "tool_call")
+        .unwrap_or_else(|| panic!("no tool call: {messages:?}"));
+    assert_eq!(call["_meta"]["haarness"]["toolName"], "read", "{call}");
+    let usage = messages
+        .iter()
+        .map(|message| &message["params"]["update"])
+        .find(|update| update["sessionUpdate"] == "usage_update")
+        .unwrap_or_else(|| panic!("no usage update: {messages:?}"));
+    assert_eq!(
+        usage["_meta"]["haarness"]["model"], "meter/meter-2",
+        "{usage}"
+    );
+
+    let bodies = bodies.lock().unwrap().clone();
+    assert!(!bodies.is_empty());
+    for body in &bodies {
+        assert_eq!(body["model"], "meter-2");
+        let system = body["messages"][0]["content"].as_str().unwrap_or_default();
+        assert!(
+            system.contains("\n\nSign every answer with -- the builder."),
+            "the session's instructions are in the system prompt: {system}"
+        );
+        let tools: Vec<&str> = body["tools"]
+            .as_array()
+            .map(|tools| {
+                tools
+                    .iter()
+                    .filter_map(|tool| tool["function"]["name"].as_str())
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert!(tools.contains(&"read"), "{tools:?}");
+        assert!(!tools.contains(&"bash"), "bash was taken away: {tools:?}");
+    }
 
     drop(stdin);
     let _ = child.wait().await;

@@ -264,6 +264,8 @@ async fn execute_goal_manager(
                 command: None,
                 attended: request.attended,
                 follows_background: request.follows_background,
+                // A command keeps the chat's instructions.
+                instructions: None,
             },
         )
         .await?;
@@ -348,6 +350,8 @@ async fn execute_prompt_command(
                 command: Some(resolved.info.name),
                 attended: request.attended,
                 follows_background: request.follows_background,
+                // A command keeps the chat's instructions.
+                instructions: None,
             },
         )
         .await?;

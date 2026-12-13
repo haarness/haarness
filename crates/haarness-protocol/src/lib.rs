@@ -863,6 +863,13 @@ pub struct StartTurnRequest {
     /// at `execution.shell_timeout_ms` (`background-commands.v1`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub follows_background: bool,
+    /// The client's own instructions for this turn, added to the system
+    /// prompt after the project's and the person's: an editor's ACP
+    /// session sends what it was opened with (`_meta.systemPrompt`) with
+    /// each prompt. They reach the chat's own requests, not its subagents',
+    /// and a client sends the same text each turn to keep the prompt cached.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]

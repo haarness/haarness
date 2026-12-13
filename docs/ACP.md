@@ -25,7 +25,7 @@ version 1.
 
 | Direction | Messages |
 | --- | --- |
-| Editor → Haarness | `initialize`, `session/new`, `session/load`, `session/prompt`, `session/cancel` |
+| Editor → Haarness | `initialize`, `session/new`, `session/load`, `session/prompt`, `session/cancel`, `session/set_config_option`, `session/close` |
 | Haarness → editor | `session/update` (text, reasoning, tool calls and results, plans, usage), `session/request_permission`, `$/cancel_request` |
 
 `initialize` advertises `loadSession`, image, audio and embedded-context prompts, and MCP over HTTP and SSE
@@ -37,6 +37,24 @@ version 1.
 - **Sessions.** A session id is the Haarness chat id. `cwd` must be absolute and resolve to the
   workspace the bridge was started for; `additionalDirectories` is refused, so an editor cannot point
   a running server at another checkout. `session/load` replays the chat's stored items as updates.
+- **What a session asks for.** `_meta` of `session/new` and `session/load` may carry:
+  - `systemPrompt`, as `{"append": "…"}` or a string: added to the system prompt of every turn the
+    session's prompts start, after the project's `AGENTS.md` and the person's instructions. Haarness
+    keeps its own prompt either way. The chat keeps the text for the turns it starts itself (queued
+    messages, background results); a session that sends none clears it.
+  - `haarness.tools`, a map of Haarness tool names to `true` or `false` (`{"bash": false,
+    "mcp__github__delete_repository": false}`): `false` takes the tool away from the session's turns,
+    from the model's list and as a hard refusal of a call. `question` and `preview` are always off,
+    since an editor shows neither.
+
+  A `_meta` of another shape is refused with `-32602`.
+- **Options.** `session/new`, `session/load` and `session/set_config_option` answer with
+  `configOptions`: `model` (every model of the connected providers as `provider/model`, grouped by
+  provider), `effort` when the model reasons (`default` and each level it takes) and `mode` (`review`,
+  `auto` or `yolo`, how the chat's requests for approval are answered). Setting `model` changes the
+  chat's model and drops a chosen level the new model does not take; `effort` goes with each prompt of
+  the session; `mode` sets the chat's approval mode, which the server may refuse (`yolo` where it is not
+  allowed).
 - **Prompts.** Text blocks become the message; image and audio blocks, and embedded PDF, image, audio
   or video resources, become attachments; an embedded text resource and a resource link are added to
   the text with their URI. An image block that carries no data but a `uri` is added to the text as a
@@ -92,8 +110,20 @@ version 1.
   sent.
 - **Usage.** After each prompt, and after `session/load`, a `usage_update` says how many tokens the
   chat's context holds (`used`, the number the Haarness apps show) out of the model's window (`size`),
-  and what the chat and its subagents have cost so far in USD when the turns are priced. It is sent
-  only when the model states its window; the prompt's response carries no usage.
+  and what the chat and its subagents have cost so far in USD when the turns are priced, with the
+  chat's model as `_meta.haarness.model` (`provider/model`). It is sent only when the model states its
+  window; the prompt's response carries no usage.
+- **Names in `_meta`.** A tool call carries `_meta.haarness.toolName`, Haarness's name for the tool,
+  and for an MCP tool `mcpServer` and `mcpTool`, the server as the editor named it. A request for
+  approval carries `_meta.haarness.permission`, the permission it asks for (`bash`, `edit`,
+  `external_directory`, `mcp__server__tool`).
+- **Failed turns.** A prompt whose turn failed answers with error `-32603`, the failure's words as its
+  message, and in `data` the words again (`error`) and why as `kind`, one of the kinds usage statistics
+  count (`rate_limited`, `quota`, `auth`, `model_unavailable`, `context_overflow`, `overloaded`,
+  `provider_error`, `network`, `timeout`, …).
+- **The project's server.** The bridge talks to the project's Haarness server, which it starts when
+  none runs, detached, and which outlives it. That server keeps the environment it started with (keys,
+  base URLs): a client that changes them stops it first (`haarness --workspace DIR serve --stop`).
 - **Commands in the background.** The bridge does not follow background work up, so an agent's
   foreground command never moves to the background by itself; one the agent starts there with
   `run_in_background` stops after `execution.shell_timeout_ms` (or the agent's own `timeout`, when it is not 0), and

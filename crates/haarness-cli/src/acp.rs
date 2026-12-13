@@ -25,17 +25,21 @@ use agent_client_protocol::schema::{
         PermissionOptionKind, Plan, PlanEntry, PlanEntryPriority, PlanEntryStatus,
         PromptCapabilities, PromptRequest, PromptResponse, RequestPermissionOutcome,
         RequestPermissionRequest, RequestPermissionResponse, SessionCapabilities,
-        SessionCloseCapabilities, SessionId, SessionNotification, SessionUpdate, StopReason,
-        TextContent, ToolCall, ToolCallContent, ToolCallLocation, ToolCallStatus, ToolCallUpdate,
-        ToolCallUpdateFields, ToolKind, UsageUpdate,
+        SessionCloseCapabilities, SessionConfigOption, SessionConfigOptionCategory,
+        SessionConfigOptionValue, SessionConfigSelectGroup, SessionConfigSelectOption, SessionId,
+        SessionNotification, SessionUpdate, SetSessionConfigOptionRequest,
+        SetSessionConfigOptionResponse, StopReason, TextContent, ToolCall, ToolCallContent,
+        ToolCallLocation, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind,
+        UsageUpdate,
     },
 };
 use agent_client_protocol::{Agent, Client, ConnectionTo, Stdio};
 use anyhow::{Context as _, Result};
 use haarness_protocol::{
-    CreateThreadRequest, Item, ItemData, McpConfigureRequest, McpOwner, PermissionReply,
-    PermissionReplyDecision, RequestId, StartTurnRequest, Thread, ThreadId, Turn, TurnId,
-    TurnStatus,
+    ApprovalMode, ApprovalModeSetting, CreateThreadRequest, Item, ItemData, McpConfigureRequest,
+    McpOwner, PermissionReply, PermissionReplyDecision, ProviderInfo, RequestId,
+    SetApprovalModeRequest, StartTurnRequest, Thread, ThreadId, Turn, TurnId, TurnStatus,
+    UpdateThreadRequest,
 };
 use haarness_tui::api::{ApiClient, SubscriptionEvent};
 use serde_json::{Value, json};
@@ -117,6 +121,74 @@ struct Service {
     /// The folder each session was last opened in (`cwd` of its
     /// `session/new` or `session/load`), as the editor spells it.
     cwds: Arc<Mutex<HashMap<String, PathBuf>>>,
+    /// What each session's editor asked of its prompts (see
+    /// [`SessionSettings`]).
+    settings: Arc<Mutex<HashMap<String, SessionSettings>>>,
+}
+
+/// What an editor asked of a session's prompts: in `_meta` when it opened
+/// the session (`systemPrompt`, `haarness.tools`), and with the `effort`
+/// option since.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct SessionSettings {
+    /// Added to the end of the system prompt of every turn the session's
+    /// prompts start. Haarness keeps its own prompt: `systemPrompt` given as
+    /// a string is added the same way as `{"append": …}`.
+    instructions: Option<String>,
+    /// Tools turned on or off for the session's turns, by Haarness's names
+    /// (`bash`, `write`, `mcp__server__tool`); `false` takes a tool away.
+    tools: HashMap<String, bool>,
+    /// The reasoning level chosen with the `effort` option; none, the
+    /// chat's configured level.
+    effort: Option<String>,
+}
+
+impl SessionSettings {
+    /// The settings `_meta` of `session/new` or `session/load` asks for.
+    fn from_meta(meta: Option<&serde_json::Map<String, Value>>) -> AcpResult<Self> {
+        let Some(meta) = meta else {
+            return Ok(Self::default());
+        };
+        let instructions = match meta.get("systemPrompt") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(text)) => Some(text.clone()),
+            Some(Value::Object(prompt)) => match prompt.get("append") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(text)) => Some(text.clone()),
+                Some(_) => return Err(invalid("_meta.systemPrompt.append must be a string")),
+            },
+            Some(_) => {
+                return Err(invalid(
+                    "_meta.systemPrompt must be a string or {\"append\": string}",
+                ));
+            }
+        }
+        .filter(|text| !text.trim().is_empty());
+        let tools = match meta
+            .get("haarness")
+            .and_then(|haarness| haarness.get("tools"))
+        {
+            None | Some(Value::Null) => HashMap::new(),
+            Some(Value::Object(tools)) => tools
+                .iter()
+                .map(|(name, on)| {
+                    on.as_bool().map(|on| (name.clone(), on)).ok_or_else(|| {
+                        invalid(format!("_meta.haarness.tools.{name} must be true or false"))
+                    })
+                })
+                .collect::<AcpResult<_>>()?,
+            Some(_) => {
+                return Err(invalid(
+                    "_meta.haarness.tools must map tool names to true or false",
+                ));
+            }
+        };
+        Ok(Self {
+            instructions,
+            tools,
+            effort: None,
+        })
+    }
 }
 
 impl Service {
@@ -143,11 +215,31 @@ impl Service {
             waits: Arc::new(Mutex::new(HashMap::new())),
             gates: Arc::new(Mutex::new(HashMap::new())),
             cwds: Arc::new(Mutex::new(HashMap::new())),
+            settings: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
+    /// What the editor asked of `session`'s prompts.
+    fn session_settings(&self, session: &SessionId) -> SessionSettings {
+        self.settings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&session.to_string())
+            .cloned()
+            .unwrap_or_default()
+    }
+
     /// The turn an editor's prompt starts.
-    fn prompt_turn(&self, text: String, attachments: Vec<String>) -> StartTurnRequest {
+    fn prompt_turn(
+        &self,
+        text: String,
+        attachments: Vec<String>,
+        settings: &SessionSettings,
+    ) -> StartTurnRequest {
+        let mut tools = settings.tools.clone();
+        // An editor shows no question cards or previews.
+        tools.insert("question".into(), false);
+        tools.insert("preview".into(), false);
         StartTurnRequest {
             request_id: RequestId::new(),
             text,
@@ -158,12 +250,12 @@ impl Service {
             agent: None,
             provider: None,
             model: None,
-            reasoning_effort: None,
-            tools: Some(HashMap::from([
-                ("question".into(), false),
-                ("preview".into(), false),
-            ])),
+            reasoning_effort: settings.effort.clone(),
+            tools: Some(tools),
             command: None,
+            // Every prompt sends the session's instructions, empty when it
+            // has none, so the chat keeps what this session asked for.
+            instructions: Some(settings.instructions.clone().unwrap_or_default()),
             ..Default::default()
         }
     }
@@ -177,6 +269,7 @@ pub async fn serve(config: Config) -> Result<()> {
     let prompt = service.clone();
     let cancel = service.clone();
     let close = service.clone();
+    let configure = service.clone();
     let served = Agent
         .builder()
         .name("haarness")
@@ -225,6 +318,16 @@ pub async fn serve(config: Config) -> Result<()> {
                 Ok(())
             },
             agent_client_protocol::on_receive_notification!(),
+        )
+        .on_receive_request(
+            async move |request: SetSessionConfigOptionRequest, responder, connection| {
+                let service = configure.clone();
+                connection.spawn(async move {
+                    responder.respond_with_result(service.set_config_option(request).await)
+                })?;
+                Ok(())
+            },
+            agent_client_protocol::on_receive_request!(),
         )
         .on_receive_request(
             async move |request: CloseSessionRequest, responder, connection| {
@@ -327,6 +430,7 @@ impl Service {
 
     async fn create(&self, request: NewSessionRequest) -> AcpResult<NewSessionResponse> {
         self.validate_scope(&request.cwd, &request.additional_directories)?;
+        let settings = SessionSettings::from_meta(request.meta.as_ref())?;
         let server = self.client.reach_server().await.map_err(unreachable)?;
         let thread = self
             .client
@@ -354,7 +458,127 @@ impl Service {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(thread.id.to_string(), request.cwd);
-        Ok(NewSessionResponse::new(thread.id.to_string()))
+        let options = self.config_options(&thread, &settings).await;
+        self.settings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(thread.id.to_string(), settings);
+        Ok(NewSessionResponse::new(thread.id.to_string()).config_options(options))
+    }
+
+    /// The session's settings an editor can change (see [`config_options`]).
+    /// A server that cannot list its providers or the chat's approval mode
+    /// leaves those out.
+    async fn config_options(
+        &self,
+        thread: &Thread,
+        settings: &SessionSettings,
+    ) -> Vec<SessionConfigOption> {
+        let providers = self.client.providers().await.unwrap_or_default();
+        let mode = self
+            .client
+            .approval_mode(thread.id)
+            .await
+            .ok()
+            .map(|info| info.mode);
+        config_options(&providers, thread, settings.effort.as_deref(), mode)
+    }
+
+    /// Changes the chat's model or approval mode, or the reasoning level of
+    /// the session's prompts, and answers with every option as it now is.
+    async fn set_config_option(
+        &self,
+        request: SetSessionConfigOptionRequest,
+    ) -> AcpResult<SetSessionConfigOptionResponse> {
+        let id = thread_id(&request.session_id)?;
+        let SessionConfigOptionValue::ValueId { value } = request.value else {
+            return Err(invalid("this option takes one of its listed values"));
+        };
+        let value = value.0.to_string();
+        let providers = self.client.providers().await.map_err(internal)?;
+        let mut thread = self.client.thread(id).await.map_err(not_found)?;
+        let mut settings = self.session_settings(&request.session_id);
+        match request.config_id.0.as_ref() {
+            "model" => {
+                let (provider, model) = value
+                    .split_once('/')
+                    .filter(|(provider, model)| listed(&providers, provider, model).is_some())
+                    .ok_or_else(|| {
+                        invalid(format!("{value} is not a model of a connected provider"))
+                    })?;
+                thread = self
+                    .client
+                    .update_thread(
+                        id,
+                        UpdateThreadRequest {
+                            title: None,
+                            archived: None,
+                            agent: None,
+                            provider: Some(provider.to_owned()),
+                            model: Some(model.to_owned()),
+                            ultracode: None,
+                        },
+                    )
+                    .await
+                    .map_err(|error| refused(&error))?;
+                // A level the new model does not take goes back to its own.
+                let efforts = efforts(&providers, &thread);
+                if settings
+                    .effort
+                    .as_ref()
+                    .is_some_and(|effort| !efforts.contains(effort))
+                {
+                    settings.effort = None;
+                }
+            }
+            "effort" => {
+                settings.effort = if value == "default" {
+                    None
+                } else if efforts(&providers, &thread).contains(&value) {
+                    Some(value)
+                } else {
+                    return Err(invalid(format!(
+                        "{}/{} takes no reasoning level {value}",
+                        thread.provider, thread.model
+                    )));
+                };
+            }
+            "mode" => {
+                let mode = match value.as_str() {
+                    "review" => ApprovalModeSetting::Review,
+                    "auto" => ApprovalModeSetting::Auto,
+                    "yolo" => ApprovalModeSetting::Yolo,
+                    _ => return Err(invalid(format!("{value} is not an approval mode"))),
+                };
+                self.client
+                    .set_approval_mode(
+                        id,
+                        &SetApprovalModeRequest {
+                            mode,
+                            revision: None,
+                        },
+                    )
+                    .await
+                    .map_err(|error| refused(&error))?;
+            }
+            other => return Err(invalid(format!("this session has no option {other}"))),
+        }
+        self.settings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(request.session_id.to_string(), settings.clone());
+        let mode = self
+            .client
+            .approval_mode(id)
+            .await
+            .ok()
+            .map(|info| info.mode);
+        Ok(SetSessionConfigOptionResponse::new(config_options(
+            &providers,
+            &thread,
+            settings.effort.as_deref(),
+            mode,
+        )))
     }
 
     async fn load(
@@ -364,6 +588,11 @@ impl Service {
     ) -> AcpResult<LoadSessionResponse> {
         self.validate_scope(&request.cwd, &request.additional_directories)?;
         let thread = thread_id(&request.session_id)?;
+        // The level chosen earlier in this process stays; `_meta` says the rest.
+        let settings = SessionSettings {
+            effort: self.session_settings(&request.session_id).effort,
+            ..SessionSettings::from_meta(request.meta.as_ref())?
+        };
         let server = self.client.reach_server().await.map_err(unreachable)?;
         let chat = self.client.thread(thread).await.map_err(not_found)?;
         self.configure_mcp(
@@ -394,7 +623,12 @@ impl Service {
         }
         self.report_usage(thread, &request.session_id, connection)
             .await;
-        Ok(LoadSessionResponse::new())
+        let options = self.config_options(&chat, &settings).await;
+        self.settings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(request.session_id.to_string(), settings);
+        Ok(LoadSessionResponse::new().config_options(options))
     }
 
     async fn prompt(
@@ -444,7 +678,14 @@ impl Service {
             let (events, event_task) = self.client.subscribe(None);
             let turn = self
                 .client
-                .start_turn(thread, self.prompt_turn(text, attachments))
+                .start_turn(
+                    thread,
+                    self.prompt_turn(
+                        text,
+                        attachments,
+                        &self.session_settings(&request.session_id),
+                    ),
+                )
                 .await
                 .map_err(|error| {
                     event_task.abort();
@@ -738,12 +979,25 @@ impl Service {
         session: &SessionId,
         connection: &ConnectionTo<Client>,
     ) {
-        let Ok(Ok(usage)) =
-            tokio::time::timeout(USAGE_WAIT, self.client.thread_usage(thread)).await
+        let Ok((Ok(usage), chat)) = tokio::time::timeout(
+            USAGE_WAIT,
+            futures::future::join(self.client.thread_usage(thread), self.client.thread(thread)),
+        )
+        .await
         else {
             return;
         };
-        if let Some(update) = usage_update(&usage) {
+        if let Some(mut update) = usage_update(&usage) {
+            // The model the chat runs on now, which clients that price turns
+            // themselves read.
+            if let Ok(chat) = chat {
+                let mut meta = serde_json::Map::new();
+                haarness_meta(&mut meta).insert(
+                    "model".into(),
+                    json!(format!("{}/{}", chat.provider, chat.model)),
+                );
+                update = update.meta(meta);
+            }
             let _ = notify(connection, session, SessionUpdate::UsageUpdate(update));
         }
     }
@@ -882,6 +1136,10 @@ impl Service {
                 .collect()
         };
         self.starting
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&key);
+        self.settings
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&key);
@@ -1219,12 +1477,18 @@ impl Service {
         if let Some(text) = script_content(payload) {
             fields = fields.content(vec![ContentBlock::Text(TextContent::new(text)).into()]);
         }
+        // Which permission it asks for (`bash`, `edit`, `mcp__server__tool`,
+        // `external_directory`), for clients that answer by rule.
+        let mut meta = child.map(Child::meta).unwrap_or_default();
+        if let Some(permission) = payload["permission"].as_str() {
+            haarness_meta(&mut meta).insert("permission".into(), json!(permission));
+        }
         let request = RequestPermissionRequest::new(
             session.clone(),
-            ToolCallUpdate::new(call, fields).meta(child.map(Child::meta)),
+            ToolCallUpdate::new(call, fields).meta(meta.clone()),
             options,
         )
-        .meta(child.map(Child::meta));
+        .meta(meta);
         Box::pin(connection.send_request(request).block_task())
     }
 
@@ -1404,7 +1668,7 @@ impl Service {
                             .status(ToolCallStatus::InProgress)
                             .locations(files.locations(&name, &arguments))
                             .raw_input(arguments)
-                            .meta(child.meta()),
+                            .meta(call_meta(&name, Some(child))),
                     ),
                 )
             }
@@ -1457,7 +1721,8 @@ impl Service {
                             .kind(tool_kind(&name))
                             .status(ToolCallStatus::InProgress)
                             .locations(files.locations(&name, &arguments))
-                            .raw_input(arguments),
+                            .raw_input(arguments)
+                            .meta(call_meta(&name, None)),
                     ),
                 )
             }
@@ -1555,7 +1820,8 @@ impl Service {
                         .kind(tool_kind(&name))
                         .status(ToolCallStatus::InProgress)
                         .locations(locations)
-                        .raw_input(arguments),
+                        .raw_input(arguments)
+                        .meta(call_meta(&name, None)),
                 ))
             }
             ItemData::ToolResult {
@@ -1845,7 +2111,7 @@ fn finish(turn: Turn) -> AcpResult<PromptResponse> {
             // before a turn starts (see `refused`).
             match haarness_core::prompt_blocked(&error) {
                 Some(refusal) => Err(invalid_request(refusal)),
-                None => Err(internal(error)),
+                None => Err(failed(&error)),
             }
         }
         TurnStatus::Queued | TurnStatus::Running => Err(internal(
@@ -2364,6 +2630,193 @@ fn internal(error: impl std::fmt::Display) -> agent_client_protocol::Error {
     agent_client_protocol::Error::internal_error().data(error.to_string())
 }
 
+/// A turn that failed: its words as the message, as the apps show them, and
+/// in `data` why, as one of the kinds usage statistics count (`rate_limited`,
+/// `quota`, `auth`, `overloaded`, `context_overflow`, … see
+/// [`haarness_core::FailureKind`]), for clients that retry or explain by
+/// kind. `data.error` repeats the words for clients that read only `data`.
+fn failed(error: &str) -> agent_client_protocol::Error {
+    let mut failure = agent_client_protocol::Error::internal_error();
+    error.clone_into(&mut failure.message);
+    failure.data(json!({"error": error, "kind": haarness_core::FailureKind::of(error)}))
+}
+
+/// The `haarness` object of `meta`, made when it has none.
+fn haarness_meta(meta: &mut serde_json::Map<String, Value>) -> &mut serde_json::Map<String, Value> {
+    let entry = meta
+        .entry("haarness")
+        .or_insert_with(|| Value::Object(serde_json::Map::new()));
+    if !entry.is_object() {
+        *entry = Value::Object(serde_json::Map::new());
+    }
+    entry.as_object_mut().expect("an object")
+}
+
+/// A tool call's `_meta`: the tool's name as Haarness calls it, and for an
+/// MCP tool its server and its own name, the server as the editor named it
+/// when the session passed it; a subagent's call also names the subagent.
+fn call_meta(name: &str, child: Option<&Child>) -> serde_json::Map<String, Value> {
+    let mut meta = child.map(Child::meta).unwrap_or_default();
+    let haarness = haarness_meta(&mut meta);
+    haarness.insert("toolName".into(), json!(name));
+    if let Some((server, tool)) = mcp_tool(name) {
+        haarness.insert("mcpServer".into(), json!(server));
+        haarness.insert("mcpTool".into(), json!(tool));
+    }
+    meta
+}
+
+/// The server and tool an MCP tool's name `mcp__server__tool` names. A
+/// server a session passed is named `acp-<session>-<name>` (see
+/// `Service::configure_mcp`): its own name is the part after the prefix.
+fn mcp_tool(name: &str) -> Option<(&str, &str)> {
+    let (server, tool) = name.strip_prefix("mcp__")?.split_once("__")?;
+    let server = server
+        .strip_prefix("acp-")
+        .and_then(|rest| {
+            rest.get(9..)
+                .filter(|_| rest.as_bytes().get(8) == Some(&b'-'))
+        })
+        .filter(|own| !own.is_empty())
+        .unwrap_or(server);
+    Some((server, tool))
+}
+
+/// The provider and model `provider/model` names, when a connected
+/// provider lists it.
+fn listed<'a>(
+    providers: &'a [ProviderInfo],
+    provider: &str,
+    model: &str,
+) -> Option<&'a haarness_protocol::ModelInfo> {
+    providers
+        .iter()
+        .filter(|candidate| candidate.authenticated && candidate.id == provider)
+        .flat_map(|candidate| &candidate.models)
+        .find(|candidate| candidate.id == model)
+}
+
+/// The reasoning levels the chat's model takes.
+fn efforts(providers: &[ProviderInfo], thread: &Thread) -> Vec<String> {
+    listed(providers, &thread.provider, &thread.model)
+        .filter(|model| model.reasoning)
+        .map(|model| model.reasoning_efforts.clone())
+        .unwrap_or_default()
+}
+
+/// A reasoning level as the apps name it.
+fn effort_name(effort: &str) -> String {
+    match effort {
+        "xhigh" => "Extra high".into(),
+        other => {
+            let mut chars = other.chars();
+            chars.next().map_or_else(String::new, |first| {
+                first.to_uppercase().chain(chars).collect()
+            })
+        }
+    }
+}
+
+/// The options an editor can change in a session, as `session/new`,
+/// `session/load` and `session/set_config_option` answer them:
+///
+/// - `model`: every model of the connected providers as `provider/model`,
+///   grouped by provider, the chat's own included;
+/// - `effort`, when the model reasons: `default` (the chat's configured
+///   level) and each level the model takes;
+/// - `mode`, when the server said: `review`, `auto` or `yolo`, how the
+///   chat's requests for approval are answered.
+fn config_options(
+    providers: &[ProviderInfo],
+    thread: &Thread,
+    effort: Option<&str>,
+    mode: Option<ApprovalMode>,
+) -> Vec<SessionConfigOption> {
+    let current = format!("{}/{}", thread.provider, thread.model);
+    let mut groups: Vec<SessionConfigSelectGroup> = providers
+        .iter()
+        .filter(|provider| provider.authenticated && !provider.models.is_empty())
+        .map(|provider| {
+            SessionConfigSelectGroup::new(
+                provider.id.clone(),
+                provider.name.clone(),
+                provider
+                    .models
+                    .iter()
+                    .map(|model| {
+                        SessionConfigSelectOption::new(
+                            format!("{}/{}", provider.id, model.id),
+                            model.display_name.clone(),
+                        )
+                    })
+                    .collect(),
+            )
+        })
+        .collect();
+    if listed(providers, &thread.provider, &thread.model).is_none() {
+        // The chat's model, though its provider lists it no longer.
+        let own = SessionConfigSelectOption::new(current.clone(), thread.model.clone());
+        match groups
+            .iter_mut()
+            .find(|group| group.group.0.as_ref() == thread.provider)
+        {
+            Some(group) => group.options.insert(0, own),
+            None => groups.insert(
+                0,
+                SessionConfigSelectGroup::new(
+                    thread.provider.clone(),
+                    thread.provider.clone(),
+                    vec![own],
+                ),
+            ),
+        }
+    }
+    let mut options = vec![
+        SessionConfigOption::select("model", "Model", current, groups)
+            .category(SessionConfigOptionCategory::Model),
+    ];
+    let levels = efforts(providers, thread);
+    if !levels.is_empty() {
+        let chosen = effort
+            .filter(|effort| levels.iter().any(|level| level == effort))
+            .unwrap_or("default");
+        let mut choices = vec![SessionConfigSelectOption::new("default", "Default")];
+        choices.extend(
+            levels
+                .iter()
+                .map(|level| SessionConfigSelectOption::new(level.clone(), effort_name(level))),
+        );
+        options.push(
+            SessionConfigOption::select("effort", "Reasoning", chosen.to_owned(), choices)
+                .category(SessionConfigOptionCategory::ThoughtLevel),
+        );
+    }
+    if let Some(mode) = mode {
+        let current = match mode {
+            ApprovalMode::Review => "review",
+            ApprovalMode::Auto => "auto",
+            ApprovalMode::Yolo => "yolo",
+        };
+        options.push(
+            SessionConfigOption::select(
+                "mode",
+                "Approvals",
+                current,
+                vec![
+                    SessionConfigSelectOption::new("review", "Review")
+                        .description("Ask before what the rules don't allow".to_owned()),
+                    SessionConfigSelectOption::new("auto", "Auto")
+                        .description("A reviewer model approves what is safe".to_owned()),
+                    SessionConfigSelectOption::new("yolo", "Yolo")
+                        .description("Approve every request the rules leave open".to_owned()),
+                ],
+            )
+            .category(SessionConfigOptionCategory::Mode),
+        );
+    }
+    options
+}
+
 /// A prompt the server refused before its turn started (a chat whose turn
 /// another window or run started, an unknown agent) is an invalid request
 /// whose message is the server's own sentence, which editors show; a failure
@@ -2455,13 +2908,226 @@ mod tests {
             agent: None,
             auto_approve: false,
         });
-        let turn = service.prompt_turn("Run the tests".into(), Vec::new());
+        let turn = service.prompt_turn(
+            "Run the tests".into(),
+            Vec::new(),
+            &SessionSettings::default(),
+        );
+        let _ = service.client.start_turn(ThreadId::new(), turn).await;
+        // What the session asked for goes with each prompt; the editor
+        // cannot turn on the tools it has no cards for.
+        let settings = SessionSettings {
+            instructions: Some("Answer in French.".into()),
+            tools: HashMap::from([("bash".into(), false), ("question".into(), true)]),
+            effort: Some("high".into()),
+        };
+        let turn = service.prompt_turn("Run the tests".into(), Vec::new(), &settings);
         let _ = service.client.start_turn(ThreadId::new(), turn).await;
         server.abort();
         let bodies = bodies.lock().unwrap();
-        assert_eq!(bodies.len(), 1);
+        assert_eq!(bodies.len(), 2);
         assert_eq!(bodies[0]["attended"], true, "{}", bodies[0]);
         assert_eq!(bodies[0]["text"], "Run the tests");
+        assert_eq!(bodies[0]["instructions"], "", "{}", bodies[0]);
+        assert!(bodies[0].get("reasoningEffort").is_none_or(Value::is_null));
+        assert_eq!(bodies[1]["instructions"], "Answer in French.");
+        assert_eq!(bodies[1]["reasoningEffort"], "high");
+        assert_eq!(
+            bodies[1]["tools"],
+            json!({"bash": false, "question": false, "preview": false})
+        );
+    }
+
+    #[test]
+    fn session_meta_gives_instructions_and_tools_and_refuses_other_shapes() {
+        let meta = |value: Value| value.as_object().cloned();
+        assert_eq!(
+            SessionSettings::from_meta(None).unwrap(),
+            SessionSettings::default()
+        );
+        let settings = SessionSettings::from_meta(
+            meta(json!({
+                "systemPrompt": {"append": "Use the project's tools."},
+                "haarness": {"tools": {"bash": false, "mcp__fullsea__DeployApp": true}},
+                "claudeCode": {"options": {"disallowedTools": ["Bash"]}}
+            }))
+            .as_ref(),
+        )
+        .unwrap();
+        assert_eq!(
+            settings.instructions.as_deref(),
+            Some("Use the project's tools.")
+        );
+        assert_eq!(
+            settings.tools,
+            HashMap::from([
+                ("bash".into(), false),
+                ("mcp__fullsea__DeployApp".into(), true)
+            ])
+        );
+        // A string adds to Haarness's prompt too; blank adds nothing.
+        let settings =
+            SessionSettings::from_meta(meta(json!({"systemPrompt": "Be brief."})).as_ref())
+                .unwrap();
+        assert_eq!(settings.instructions.as_deref(), Some("Be brief."));
+        let settings =
+            SessionSettings::from_meta(meta(json!({"systemPrompt": {"append": "  "}})).as_ref())
+                .unwrap();
+        assert_eq!(settings.instructions, None);
+        for refused in [
+            json!({"systemPrompt": 3}),
+            json!({"systemPrompt": {"append": ["a"]}}),
+            json!({"haarness": {"tools": ["bash"]}}),
+            json!({"haarness": {"tools": {"bash": "no"}}}),
+        ] {
+            assert!(
+                SessionSettings::from_meta(meta(refused.clone()).as_ref()).is_err(),
+                "{refused}"
+            );
+        }
+    }
+
+    #[test]
+    fn config_options_list_models_by_provider_the_model_levels_and_the_modes() {
+        let model = |id: &str, name: &str, efforts: &[&str]| haarness_protocol::ModelInfo {
+            id: id.into(),
+            display_name: name.into(),
+            reasoning: !efforts.is_empty(),
+            reasoning_efforts: efforts.iter().map(|effort| (*effort).to_owned()).collect(),
+            ..serde_json::from_value(json!({
+                "id": id, "displayName": name, "reasoning": false, "reasoningEfforts": [],
+                "images": false, "video": false, "tools": true
+            }))
+            .unwrap()
+        };
+        let provider = |id: &str, name: &str, authenticated: bool, models| ProviderInfo {
+            id: id.into(),
+            name: name.into(),
+            authenticated,
+            models,
+        };
+        let providers = vec![
+            provider(
+                "gemini",
+                "Google Gemini",
+                true,
+                vec![
+                    model(
+                        "gemini-4-neon",
+                        "Gemini 4 Neon",
+                        &["low", "medium", "high", "xhigh"],
+                    ),
+                    model("gemini-4-hydrogen", "Gemini 4 Hydrogen", &["low", "high"]),
+                ],
+            ),
+            provider(
+                "openai",
+                "OpenAI",
+                true,
+                vec![model("gpt-4.1", "GPT-4.1", &[])],
+            ),
+            provider(
+                "anthropic",
+                "Anthropic",
+                false,
+                vec![model("claude-opus-5-5", "Claude Opus 5.5", &["low"])],
+            ),
+        ];
+        let thread: Thread = serde_json::from_value(json!({
+            "id": ThreadId::new(), "title": "ACP session", "archived": false, "agent": "build",
+            "provider": "gemini", "model": "gemini-4-neon",
+            "createdAt": "2026-12-13T00:00:00Z", "updatedAt": "2026-12-13T00:00:00Z"
+        }))
+        .unwrap();
+        let options = serde_json::to_value(config_options(
+            &providers,
+            &thread,
+            Some("xhigh"),
+            Some(ApprovalMode::Auto),
+        ))
+        .unwrap();
+        assert_eq!(options[0]["id"], "model");
+        assert_eq!(options[0]["category"], "model");
+        assert_eq!(options[0]["currentValue"], "gemini/gemini-4-neon");
+        // Signed-out providers' models are not offered.
+        assert_eq!(
+            options[0]["options"],
+            json!([
+                {"group": "gemini", "name": "Google Gemini", "options": [
+                    {"value": "gemini/gemini-4-neon", "name": "Gemini 4 Neon"},
+                    {"value": "gemini/gemini-4-hydrogen", "name": "Gemini 4 Hydrogen"}
+                ]},
+                {"group": "openai", "name": "OpenAI", "options": [
+                    {"value": "openai/gpt-4.1", "name": "GPT-4.1"}
+                ]}
+            ])
+        );
+        assert_eq!(options[1]["id"], "effort");
+        assert_eq!(options[1]["category"], "thought_level");
+        assert_eq!(options[1]["currentValue"], "xhigh");
+        let levels: Vec<&str> = options[1]["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|option| option["value"].as_str().unwrap())
+            .collect();
+        assert_eq!(levels, ["default", "low", "medium", "high", "xhigh"]);
+        assert_eq!(options[1]["options"][4]["name"], "Extra high");
+        assert_eq!(options[2]["id"], "mode");
+        assert_eq!(options[2]["currentValue"], "auto");
+        // A model without levels has no effort option; a level it does not
+        // take shows as the default; an unlisted model stays the current one.
+        let mut other = thread.clone();
+        other.provider = "openai".into();
+        other.model = "gpt-4.1".into();
+        let options =
+            serde_json::to_value(config_options(&providers, &other, Some("high"), None)).unwrap();
+        assert_eq!(options.as_array().unwrap().len(), 1);
+        other.model = "gpt-9".into();
+        let options = serde_json::to_value(config_options(&providers, &other, None, None)).unwrap();
+        assert_eq!(options[0]["currentValue"], "openai/gpt-9");
+        assert_eq!(
+            options[0]["options"][1]["options"][0]["value"],
+            "openai/gpt-9"
+        );
+        let options =
+            serde_json::to_value(config_options(&providers, &thread, Some("max"), None)).unwrap();
+        assert_eq!(options[1]["currentValue"], "default");
+    }
+
+    #[test]
+    fn tool_calls_name_their_tool_and_an_mcp_tool_its_server_as_the_editor_named_it() {
+        let meta =
+            serde_json::to_value(call_meta("mcp__acp-1a2b3c4d-fullsea__DeployApp", None)).unwrap();
+        assert_eq!(
+            meta,
+            json!({"haarness": {"toolName": "mcp__acp-1a2b3c4d-fullsea__DeployApp", "mcpServer": "fullsea", "mcpTool": "DeployApp"}})
+        );
+        assert_eq!(
+            mcp_tool("mcp__github__create_issue"),
+            Some(("github", "create_issue"))
+        );
+        assert_eq!(
+            mcp_tool("mcp__acp-short__tool"),
+            Some(("acp-short", "tool"))
+        );
+        assert_eq!(mcp_tool("bash"), None);
+        let child = Child::new(ThreadId::new(), "Check the tests");
+        let meta = serde_json::to_value(call_meta("bash", Some(&child))).unwrap();
+        assert_eq!(meta["haarness"]["toolName"], "bash");
+        assert_eq!(meta["haarness"]["childTitle"], "Check the tests");
+        assert!(meta["haarness"].get("mcpServer").is_none());
+    }
+
+    #[test]
+    fn a_failed_turn_says_its_words_and_its_kind() {
+        let error = failed(
+            "Anthropic rejected the request: HTTP 429 Too Many Requests: rate limit exceeded",
+        );
+        assert!(error.message.contains("429"), "{}", error.message);
+        let data = error.data.unwrap();
+        assert_eq!(data["kind"], "rate_limited", "{data}");
+        assert!(data["error"].as_str().unwrap().contains("rate limit"));
     }
 
     #[test]

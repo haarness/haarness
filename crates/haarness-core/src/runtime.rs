@@ -4843,6 +4843,7 @@ impl AgentRuntime {
                         command: None,
                         attended: input.attended,
                         follows_background: input.follows_background,
+                        instructions: None,
                     },
                     Vec::new(),
                     None,
@@ -5054,6 +5055,7 @@ impl AgentRuntime {
                         command: None,
                         attended: request.attended,
                         follows_background: request.follows_background,
+                        instructions: None,
                     },
                     Vec::new(),
                     None,
@@ -8851,6 +8853,19 @@ impl AgentRuntime {
                 }
             }
         }
+        // Instructions a client sends replace the chat's (empty ones clear
+        // them); a turn that sends none keeps them.
+        match &request.instructions {
+            Some(text) if !request.synthetic => {
+                let text = Some(text.clone()).filter(|text| !text.trim().is_empty());
+                if settings.instructions != text {
+                    settings.instructions = text;
+                    changed = true;
+                }
+            }
+            Some(_) => {}
+            None => request.instructions.clone_from(&settings.instructions),
+        }
         if !request.synthetic
             && (!settings.recorded || settings.reasoning_effort != request.reasoning_effort)
         {
@@ -11313,6 +11328,11 @@ struct ChatTurnSettings {
     /// A client's prompt has recorded an effort, even "none chosen".
     #[serde(default)]
     recorded: bool,
+    /// The instructions a client's latest prompt sent (an ACP session's),
+    /// which turns that send none (queued, steered and background-result
+    /// turns, another client's) keep, so the system prompt stays the same.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    instructions: Option<String>,
 }
 
 impl RunnerTask {
@@ -12926,6 +12946,18 @@ impl RunnerTask {
                     ultracode.as_deref(),
                     self.output_schema.is_some(),
                 );
+                // The client's own instructions, as it sent them, after the
+                // project's and the person's.
+                if let Some(instructions) = self
+                    .request
+                    .instructions
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty())
+                {
+                    system.push_str("\n\n");
+                    system.push_str(instructions);
+                }
                 // At the step limit the model is asked to sum up. Its tools and
                 // the system prompt stay as every earlier round sent them, so
                 // the provider reads the cached prompt prefix (and Bedrock
@@ -16975,6 +17007,8 @@ impl RunnerTask {
             // A subagent's commands never move to the background by
             // themselves: its parent waits for its answer, not for a person.
             follows_background: false,
+            // The client's instructions are for the chat it talks to.
+            instructions: None,
         };
         let (turn, user, _) = self
             .repository
