@@ -121,6 +121,37 @@ but never a provider's page: confirming a price is a person's job. Fix or add th
 entry in haarness-cloud from the provider's page with today's `checked` date,
 then `--sync` copies the table here.
 
+## New models: 2026-12-13
+
+New since the last update: GPT-6.3 Astra, and Z.ai's GLM-5.4 and GLM-5.3-FlashX-Legal. Anthropic,
+DeepSeek and xAI list nothing new; Gemini's additions are Live, transcription, image and music models
+and agents, none of which can run a chat. The facts below were probed against the live APIs.
+
+| Provider | Change |
+| --- | --- |
+| OpenAI | GPT-6.3 Astra takes `low` to `max` (not `none` or `minimal`) and no `temperature` or `top_p`, and caches a system prompt sent as a leading developer message (7,717 of 7,720 tokens on a repeat) but none sent as `instructions`: the version rules for GPT-6.2 and later already gave it all of that. It is now named, limited (1,050,000 context, 128,000 output) and priced from OpenAI's page ($8/$40, cached input $0.40, 30-minute cache writes $10; above 272K input tokens $16/$60), and follows GPT-6.2 Sol in the fallback list. A ChatGPT sign-in lists it with a `persistent` level, OpenAI's persistent reasoning, which a request asks for by leaving the effort out; the transport refuses it as an effort, so a chat set to it ran at `max` after a refused first request. It is no longer offered, as Codex's `ultra` isn't. |
+| OpenAI prices | GPT-5.6 Sol's promotional $4/$20 ran out after 2026-11-21. OpenAI's page now lists $5/$30 (cached input $0.50, cache writes $6.25; $10/$45 above 272K), which the table, and so Cloud, now bills. The other OpenAI entries matched the page and were marked checked. |
+| Z.ai | GLM-5.4 and GLM-5.3-FlashX-Legal were listed as models that neither think nor read images, with no context window or price, so a chat on either never compacted. Both always think and take `low`, `high` and `max` only (any other level, and `thinking` disabled, is a 400), read images and have 1M-token windows. GLM-5.4 costs $1.40/$4.40 (cached input $0.26), FlashX-Legal $0.37/$1.25 (cached input $0.075). GLM-5.3 and later are now read by version, so a later GLM gets the same levels; GLM-5.4 leads the fallback list. |
+| Gemini | Lyria 3.5 (and the earlier Lyria 3 previews), the Antigravity agents and Deep Research list `generateContent`, so they were offered as chat models. Lyria answers in audio, Antigravity refuses function calling and Deep Research takes only Google's Interactions API; Haarness and the Router now leave all three out. |
+| Anthropic | Claude Haiku 4.5, Opus 4.5 and earlier give structured output (workflow steps, side questions with a schema) through a forced tool call, and Anthropic refuses thinking beside one, so every such request failed at any reasoning level. It now goes without thinking, and `none` turns their thinking off instead of asking for a mid-sized budget. |
+| Haarness Router | GLM-5.4 fell under the rule for GLM before 5.2, so a `none` effort became `thinking` disabled, which Z.ai refuses, and a picture was refused before it was sent. GLM-5.3 and later take `low`, `high` and `max` there too, and GLM-5.4 reads images. |
+
+Unchanged on purpose: Google's `gemini-pro-latest`, `gemini-flash-latest` and `gemini-flash-lite-latest`
+now answer with 3.1 Pro Preview, 3.8 Flash and 3.5 Flash-Lite; Haarness sends these aliases a thinking
+budget, which all three take at every effort. Mistral now also serves GLM-5.4 (`zai-glm-5-4`) and DeepSeek
+V4.1 Flash, listed by id and without reasoning levels; they answer at their own default. OpenRouter's new
+models (Qwen4, MiniMax M4, GLM 5.4, Step 5, Amazon Ergo and the `~…-latest` aliases among them) take their
+names, limits and prices from its list. Google still lists Gemini 2.5 Pro, Flash and Flash-Lite but answers a
+key from a newer project with a 404 ("no longer available to new users"); older projects keep them, so they
+stay listed, and the live candidates no longer include them.
+
+Live verification: `scripts/test-models-live.py` with OpenAI, Anthropic and Gemini API keys (tools,
+reasoning, image, schema, cost and fallback scenarios on 39 models) passed everything but the Claude
+structured-output failures above, now fixed and passing, and the retired Gemini 2.5 models. A ChatGPT
+sign-in, Z.ai and OpenRouter passed GPT-6.3 Astra, GPT-6.2 Sol and Astra, Gemini 4 Neon, GLM-5.3 and
+FlashX-Legal. GLM-5.4 misnames the colour of small solid images (8 and 64 pixels) at Z.ai itself, where
+GLM-5.3-FlashX reads them; at 256 pixels it reads them right.
+
 ## New models: 2026-11-19
 
 New since the last update: Gemini 4 Neon, Hydrogen and Carbon, GPT-6.2 Sol and Astra,

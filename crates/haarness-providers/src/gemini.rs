@@ -595,6 +595,12 @@ fn supports_harness_chat(id: &str) -> bool {
         // Specialty models that need their own tools; the Cloud router skips them too.
         "robotics",
         "computer-use",
+        // Lyria writes music and answers in audio; the Antigravity agents
+        // refuse function calling and Deep Research takes only the
+        // Interactions API (probed 2026-12-13), so none can run a chat.
+        "lyria",
+        "antigravity",
+        "deep-research",
         // Gemma through this API refuses system instructions and tools.
         "gemma",
     ];
@@ -1453,6 +1459,11 @@ data: {"responseId":"response-1","candidates":[{"content":{"role":"model"},"fini
             "gemini-3.8-live",
             "gemini-robotics-er-2-preview",
             "gemini-2.5-computer-use-preview-10-2025",
+            "lyria-3.5",
+            "lyria-3-pro-preview",
+            "antigravity-preview-latest",
+            "antigravity-preview-09-2026",
+            "deep-research-max-preview-04-2026",
         ] {
             assert!(discovered_model(&json!({"name":format!("models/{id}"),"supportedGenerationMethods":["generateContent"]})).is_none());
         }
