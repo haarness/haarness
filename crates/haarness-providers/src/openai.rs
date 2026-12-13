@@ -426,8 +426,11 @@ fn effort_rank(level: &str) -> usize {
 /// agents of its own. Sent as an effort it fails every request ("Invalid
 /// value: 'ultra'"), so a person who chose the strongest level offered had
 /// every turn fail. Haarness's `max` is the same reasoning, and ultracode its
-/// own way to hand work out.
-const CODEX_MODES: [&str; 1] = ["ultra"];
+/// own way to hand work out. `persistent`, listed for GPT-6.3 Astra, is
+/// OpenAI's persistent reasoning, which a request asks for by leaving the
+/// effort out: as an effort the transport refuses it (probed 2026-12-13), so
+/// a person who chose it got `max` after a refused first request.
+const CODEX_MODES: [&str; 2] = ["ultra", "persistent"];
 
 /// Parse the ChatGPT account catalog. Hidden entries and models carrying a
 /// retirement notice stay out of the advertised list but remain accepted, so
@@ -1086,6 +1089,7 @@ fn model(id: &str, reasoning: bool) -> ModelInfo {
 pub(crate) fn preferred_models() -> Vec<ModelInfo> {
     vec![
         model("gpt-6.2-sol", true),
+        model("gpt-6.3-astra", true),
         model("gpt-6.2-astra", true),
         model("gpt-6.1-sol", true),
         model("gpt-6.1-terra", true),
@@ -1577,7 +1581,7 @@ mod tests {
             };
             Json(json!({"models": [
                 {"slug":"gpt-5.6-luna","display_name":"GPT-5.6-Luna","visibility":"list","priority":8,"context_window":272_000,"input_modalities":["text","image"],"supported_reasoning_levels":levels(&["low","medium","high","xhigh","max"]),"upgrade":null},
-                {"slug":"gpt-6-astra","display_name":"GPT-6-Astra","visibility":"list","priority":1,"context_window":272_000,"input_modalities":["text","image"],"supported_reasoning_levels":levels(&["low","medium","high","xhigh","max","ultra","boundless"]),"upgrade":null},
+                {"slug":"gpt-6-astra","display_name":"GPT-6-Astra","visibility":"list","priority":1,"context_window":272_000,"input_modalities":["text","image"],"supported_reasoning_levels":levels(&["low","medium","high","xhigh","max","ultra","persistent","boundless"]),"upgrade":null},
                 {"slug":"gpt-reserve","display_name":"GPT-Reserve","visibility":"hide","priority":3,"supported_reasoning_levels":levels(&["low"])},
                 {"slug":"gpt-5.6-sol","display_name":"GPT-5.6-Sol","visibility":"list","priority":4,"context_window":272_000,"input_modalities":["text","image"],"supported_reasoning_levels":levels(&["low","medium","high","xhigh","max","ultra"]),"upgrade":null},
                 {"slug":"gpt-5.5","display_name":"GPT-5.5","visibility":"list","priority":12,"context_window":272_000,"input_modalities":["text"],"supported_reasoning_levels":levels(&["low","medium","high","xhigh"]),"upgrade":{"model":"gpt-5.6-sol","retirement_at":"2026-10-14T19:00:00Z"}},
@@ -1646,7 +1650,7 @@ mod tests {
         assert_eq!(
             astra.reasoning_efforts,
             ["low", "medium", "high", "xhigh", "max", "boundless"],
-            "every level the account lists is kept, a new one included, but not Codex's ultra mode"
+            "every level the account lists is kept, a new one included, but not the ultra or persistent modes"
         );
         assert_eq!(
             models[1].reasoning_efforts,
@@ -2361,6 +2365,10 @@ mod tests {
         assert_eq!(requests[2]["instructions"], "Be brief.");
         assert_eq!(requests[2]["input"][0]["role"], "user");
         assert!(system_leads_input("gpt-6.2-astra"));
+        // Probed 2026-12-13: GPT-6.3 Astra caches a leading developer message
+        // (7,717 of 7,720 tokens on the second request) and nothing sent as
+        // `instructions`, as GPT-6.2 does.
+        assert!(system_leads_input("gpt-6.3-astra"));
         assert!(!system_leads_input("gpt-6-astra"));
         assert!(!system_leads_input("o4-mini"));
         assert!(!system_leads_input("team-model"));

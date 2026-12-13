@@ -95,6 +95,7 @@ mod tests {
     #[test]
     fn routed_catalog_groups_generations_and_variants_instead_of_reverse_alphabetical_ids() {
         let expected = [
+            "openai/gpt-6.3-astra",
             "openai/gpt-6.2-astra",
             "openai/gpt-6.2-sol",
             "openai/gpt-6.1-sol",
