@@ -1118,9 +1118,9 @@ fn apply_known_compatible_metadata(provider: &str, info: &mut ModelInfo) {
                 info.display_name = "GLM-5.1".into();
             }
             info.reasoning |= !info.reasoning_efforts.is_empty() || id == "glm-5.1";
-            // Z.ai's list says nothing of input; the 5.3 Flash models read
-            // pictures, the others refuse anything but text.
-            info.images |= matches!(id, "glm-5.3-flash" | "glm-5.3-flashx");
+            // Z.ai's list says nothing of input; GLM-5.4 and the 5.3 Flash
+            // models read pictures, the others refuse anything but text.
+            info.images |= zai_reads_images(id);
             // Z.ai's list gives no context windows; without one a chat
             // never compacts and fails once it outgrows the model.
             info.context_window = info.context_window.or(zai_context_window(id));
@@ -1932,12 +1932,45 @@ fn zai_thinking_switch(model: &str) -> bool {
     )
 }
 
+/// The version a GLM id names: (5, 4) for `glm-5.4`, (5, 3) for
+/// `glm-5.3-flashx-legal`, (5, 0) for `glm-5-turbo`.
+fn glm_version(model: &str) -> Option<(u32, u32)> {
+    let rest = model.strip_prefix("glm-")?;
+    let number = |text: &str| -> Option<(u32, usize)> {
+        let digits = text.bytes().take_while(u8::is_ascii_digit).count();
+        Some((text[..digits].parse().ok()?, digits))
+    };
+    let (major, digits) = number(rest)?;
+    let minor = rest[digits..]
+        .strip_prefix('.')
+        .and_then(number)
+        .map_or(0, |(minor, _)| minor);
+    Some((major, minor))
+}
+
+/// GLM-5.3 and later always think and take `low`, `high` and `max` only:
+/// any other level, and `thinking` disabled, is a 400 ("This model always
+/// engages in thinking and cannot be disabled"), probed 2026-12-13 for 5.4,
+/// 5.3 and 5.3-FlashX-Legal. A later version is taken to do the same.
+fn zai_always_thinks(model: &str) -> bool {
+    glm_version(model).is_some_and(|version| version >= (5, 3))
+}
+
+/// docs.z.ai, checked 2026-12-13: images, video and files are read by GLM-5.4
+/// and the 5.3 Flash models (FlashX and FlashX-Legal among them); every other
+/// GLM model takes text only. A later version is taken to read them too.
+fn zai_reads_images(model: &str) -> bool {
+    model.starts_with("glm-5.3-flash") || glm_version(model).is_some_and(|version| version >= (5, 4))
+}
+
 /// GLM context windows as each model's page on docs.z.ai lists them,
-/// checked 2026-11-01: 1M for GLM-5.3 (and its Flash models) and 5.2, 200K
-/// for 5.1, 5, 5-Turbo, 4.7 and 4.6, 128K for 4.5 and 4.5-Air.
+/// checked 2026-11-01 and for GLM-5.4 and 5.3-FlashX-Legal 2026-12-13: 1M for
+/// GLM-5.4, 5.3 (and its Flash models) and 5.2, 200K for 5.1, 5, 5-Turbo, 4.7
+/// and 4.6, 128K for 4.5 and 4.5-Air.
 fn zai_context_window(model: &str) -> Option<u64> {
     Some(match model {
-        "glm-5.3" | "glm-5.3-flash" | "glm-5.3-flashx" | "glm-5.2" => 1_000_000,
+        "glm-5.4" | "glm-5.3" | "glm-5.3-flash" | "glm-5.3-flashx" | "glm-5.3-flashx-legal"
+        | "glm-5.2" => 1_000_000,
         "glm-5.1" | "glm-5" | "glm-5-turbo" | "glm-4.7" | "glm-4.6" => 200_000,
         "glm-4.5" | "glm-4.5-air" => 128_000,
         _ => return None,
@@ -1945,12 +1978,13 @@ fn zai_context_window(model: &str) -> Option<u64> {
 }
 
 /// Z.ai's list prices per million tokens (input, cached input, output), as
-/// listed on docs.z.ai/guides/overview/pricing, checked 2026-11-01.
+/// listed on docs.z.ai/guides/overview/pricing, checked 2026-11-01 and for
+/// GLM-5.4 and 5.3-FlashX-Legal 2026-12-13.
 fn zai_list_price(model: &str) -> Option<(f64, f64, f64)> {
     Some(match model {
-        "glm-5.3" | "glm-5.2" | "glm-5.1" => (1.4, 0.26, 4.4),
+        "glm-5.4" | "glm-5.3" | "glm-5.2" | "glm-5.1" => (1.4, 0.26, 4.4),
         "glm-5.3-flash" => (0.15, 0.03, 0.5),
-        "glm-5.3-flashx" => (0.37, 0.075, 1.25),
+        "glm-5.3-flashx" | "glm-5.3-flashx-legal" => (0.37, 0.075, 1.25),
         "glm-5" => (1.0, 0.2, 3.2),
         "glm-4.7" | "glm-4.6" | "glm-4.5" => (0.6, 0.11, 2.2),
         "glm-4.5-air" => (0.2, 0.03, 1.1),
@@ -1964,10 +1998,10 @@ fn known_reasoning_efforts(provider: &str, model: &str) -> Vec<&'static str> {
             vec!["low", "medium", "high"]
         }
         ("xai", "grok-4.6" | "grok-4.7") => vec!["low", "medium", "high", "xhigh"],
-        // GLM 5.3 always thinks and takes these levels only; 5.2 takes every
-        // level; the older models ignore a level and switch thinking with
-        // `thinking` (see `zai_thinking_switch`).
-        ("zai", "glm-5.3" | "glm-5.3-flash" | "glm-5.3-flashx") => vec!["low", "high", "max"],
+        // GLM 5.3 and later always think and take these levels only; 5.2
+        // takes every level; the older models ignore a level and switch
+        // thinking with `thinking` (see `zai_thinking_switch`).
+        ("zai", model) if zai_always_thinks(model) => vec!["low", "high", "max"],
         ("zai", "glm-5.2") => vec!["none", "low", "medium", "high", "max"],
         ("zai", model) if zai_thinking_switch(model) => vec!["none", "high"],
         (
@@ -7555,6 +7589,29 @@ mod tests {
         let info = |id: &str| model_info("zai", id, CompatibleModelDefaults::default());
         assert_eq!(info("glm-5.3").reasoning_efforts, ["low", "high", "max"]);
         assert_eq!(info("glm-5.1").reasoning_efforts, ["none", "high"]);
+        // GLM-5.4 and 5.3-FlashX-Legal, new on 2026-12-02: always thinking,
+        // pictures read, 1M tokens and a list price.
+        for id in ["glm-5.4", "glm-5.3-flashx-legal"] {
+            let model = info(id);
+            assert!(model.reasoning, "{id}");
+            assert_eq!(model.reasoning_efforts, ["low", "high", "max"], "{id}");
+            assert!(model.images, "{id}");
+            assert_eq!(model.context_window, Some(1_000_000), "{id}");
+        }
+        assert_eq!(
+            info("glm-5.4").pricing.map(|price| (price.input, price.cache_read, price.output)),
+            Some((1.4, 0.26, 4.4))
+        );
+        assert_eq!(
+            info("glm-5.3-flashx-legal").pricing.map(|price| (price.input, price.output)),
+            Some((0.37, 1.25))
+        );
+        assert_eq!(info("glm-5.4").display_name, "GLM-5.4");
+        assert_eq!(super::glm_version("glm-5-turbo"), Some((5, 0)));
+        assert_eq!(super::glm_version("glm-5.3-flashx-legal"), Some((5, 3)));
+        assert_eq!(super::glm_version("chatglm"), None);
+        assert!(!super::zai_always_thinks("glm-5.2") && super::zai_always_thinks("glm-6"));
+        assert!(!super::zai_reads_images("glm-5.3") && super::zai_reads_images("glm-5.3-flash"));
         assert_eq!(
             info("glm-5.2").reasoning_efforts,
             ["none", "low", "medium", "high", "max"]
