@@ -1125,6 +1125,10 @@ fn is_provider_usage_limit(error: &CoreError) -> bool {
         "insufficient_quota",
         "resource_exhausted",
         "usage limit",
+        // Haarness Cloud's credits, held by the account's other requests until
+        // they finish ("…using the rest of your Haarness Cloud credits right
+        // now").
+        "haarness cloud credits right now",
     ]
     .iter()
     .any(|marker| message.contains(marker))
@@ -26492,6 +26496,8 @@ mod tests {
             "Haarness Cloud is already running as many of your requests at once as its rate limit allows. Try again in a moment, or once another chat or agent finishes.",
             "Haarness Cloud's router is at its rate limit for requests at once. Please retry in 17s.",
             "HTTP 429 Too Many Requests: Please retry in 3s.",
+            // The account's credits, held by its other requests until they finish.
+            "Your other requests are using the rest of your Haarness Cloud credits right now. Try again in a moment, or once another chat or agent finishes.",
         ]
         .map(|message| CoreError::Provider(message.into()));
         let mut budget = super::RetryBudget::default();

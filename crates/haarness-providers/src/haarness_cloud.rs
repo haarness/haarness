@@ -276,12 +276,18 @@ fn unauthorized(error: &CoreError) -> bool {
     matches!(error, CoreError::Provider(message) if message.starts_with("HTTP 401"))
 }
 
-/// The router's refusals for a busy key or router (see [`readable_with`]).
+/// The router's refusals for a busy key or router, or for credits the
+/// account's own requests still hold (see [`readable_with`]).
 fn busy(error: &CoreError) -> bool {
     matches!(error, CoreError::Provider(message) if
-        ["[concurrency_limited]", "[router_overloaded]", "[rate_limited]"]
-            .iter()
-            .any(|code| message.contains(code)))
+        [
+            "[concurrency_limited]",
+            "[router_overloaded]",
+            "[rate_limited]",
+            "[credits_in_flight]",
+        ]
+        .iter()
+        .any(|code| message.contains(code)))
 }
 
 /// The most a busy refusal is held back, in milliseconds, so that agents
@@ -613,6 +619,14 @@ fn readable_with(error: CoreError, place: &str, refused: Refused<'_>) -> CoreErr
         // waits longer than a fixed one. "rate limit" makes it a usage limit.
         "Haarness Cloud is already running as many of your requests at once as its rate limit \
          allows. Try again in a moment, or once another chat or agent finishes."
+            .to_owned()
+    } else if message.contains("[credits_in_flight]") {
+        // What is left of the account's credits is held by its other
+        // requests, and comes back as each finishes: the turn backs off on
+        // "Try again in a moment" as for a busy key, and the runtime reads
+        // "Haarness Cloud credits right now" as a usage limit that passes.
+        "Your other requests are using the rest of your Haarness Cloud credits right now. Try \
+         again in a moment, or once another chat or agent finishes."
             .to_owned()
     } else if message.contains("[router_overloaded]") {
         // The router's own limit on requests at once, across every account:
@@ -1639,6 +1653,28 @@ mod tests {
                     "{message}"
                 );
             }
+        }
+    }
+
+    /// Cloud asks a request to wait while the account's own requests still
+    /// running hold the credits it needs: they come back as those finish. The
+    /// turn waits it out as it does a busy key (a usage limit that says to
+    /// try again in a moment), and the words say whose requests hold them.
+    #[test]
+    fn credits_the_accounts_other_requests_hold_are_waited_out() {
+        let raw = "HTTP 429 Too Many Requests: [credits_in_flight] this account's remaining credits \
+                   are held by its requests still running; try again when one finishes Please \
+                   retry in 5s.";
+        assert!(busy(&CoreError::Provider(raw.into())));
+        for readable in [readable, readable_router] {
+            let CoreError::Provider(message) = readable(CoreError::Provider(raw.into())) else {
+                panic!("still a provider error");
+            };
+            assert_eq!(
+                message,
+                "Your other requests are using the rest of your Haarness Cloud credits right \
+                 now. Try again in a moment, or once another chat or agent finishes."
+            );
         }
     }
 
