@@ -3165,9 +3165,11 @@ impl ModelProvider for OpenAiCompatibleProvider {
             // refused in words then, as for a server known to take none. A
             // provider known to read PDFs, and a Haarness router (which
             // sends each model's PDFs as that model takes them), are never
-            // asked so; nor is Ollama's own API, which gets PDFs as text.
+            // asked so; nor is Ollama's own API, which gets PDFs as text. A
+            // refusal of the usage option is answered below instead.
             } else if matches!(status.as_u16(), 400 | 415 | 422)
                 && !pdfs.sent.is_empty()
+                && !text.contains("stream_options")
                 && takes_inline_pdf(&self.id).is_none()
                 && !self.id.starts_with("router")
                 && ollama_native.is_none()
@@ -3647,23 +3649,34 @@ fn refuses_file_parts(text: &str) -> bool {
     ]
     .iter()
     .any(|words| lower.contains(words));
+    // Words a server uses for a part it doesn't take, and for much else
+    // (a setting, a level, a role): they count only beside the file part, or
+    // a message content's type, named.
+    let named = |name: &str| {
+        lower
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|word| word == name)
+    };
+    let names_the_part = named("file") || (named("content") && named("type"));
+    let refuses_a_part = [
+        "content part type",
+        "content type",
+        "part type",
+        "not one of the allowed values",
+        "valid string",
+        "must be a string",
+        "should be a string",
+        "expected a string",
+        "unknown variant",
+        "unsupported",
+        "not supported",
+    ]
+    .iter()
+    .any(|words| lower.contains(words));
     !about_one_pdf
-        && [
-            "content part type",
-            "content type",
-            "part type",
-            "not one of the allowed values",
-            "file_id or file_data",
-            "valid string",
-            "must be a string",
-            "should be a string",
-            "expected a string",
-            "unknown variant",
-            "unsupported",
-            "not supported",
-        ]
-        .iter()
-        .any(|words| lower.contains(words))
+        && (lower.contains("content part type")
+            || lower.contains("file_id or file_data")
+            || (refuses_a_part && names_the_part))
 }
 
 /// The words of a refusal's body: in JSON, its text fields other than the
@@ -9527,9 +9540,66 @@ mod tests {
             r#"{"error":{"message":"The PDF is encrypted and could not be read"}}"#,
             r#"{"error":{"message":"Unsupported file: the PDF is corrupted"}}"#,
             r#"{"error":{"message":"messages: content must not be empty"}}"#,
+            // Refusals of something else, in words a refused part also gets.
+            r#"{"error":{"message":"Unsupported value: 'xhigh' is not supported with this model.","param":"reasoning_effort"}}"#,
+            r#"{"error":{"message":"'reasoning_effort' : value is not one of the allowed values ['low','medium','high']"}}"#,
+            "Failed to deserialize the JSON body into the target type: messages[0].role: unknown variant `developer`, expected one of `system`, `user`, `assistant`",
+            r#"{"error":{"message":"Unsupported parameter: 'stream_options' is not supported with this model."}}"#,
+            r#"{"error":{"message":"Unsupported value: the 'profile' setting is not supported"}}"#,
         ] {
             assert!(!super::refuses_file_parts(refusal), "{refusal}");
         }
+    }
+
+    /// A server that takes PDFs but no usage option, and says so in words a
+    /// refused part also gets.
+    async fn refuses_stream_options(
+        State(state): State<FixtureState>,
+        Json(request): Json<Value>,
+    ) -> axum::response::Response {
+        use axum::response::IntoResponse as _;
+        let asked = request.get("stream_options").is_some();
+        state.0.lock().push(request);
+        if asked {
+            return (
+                axum::http::StatusCode::BAD_REQUEST,
+                Json(json!({"error":{"message":"Unsupported parameter: 'stream_options' is not supported with this model.","type":"invalid_request_error"}})),
+            )
+                .into_response();
+        }
+        (
+            [(CONTENT_TYPE, "text/event-stream")],
+            "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+        )
+            .into_response()
+    }
+
+    /// A refusal of the usage option in a chat that holds a PDF is answered
+    /// by asking again without the option, with the PDF still sent.
+    #[tokio::test]
+    async fn a_refused_usage_option_is_left_out_in_a_chat_with_a_pdf() {
+        let (provider, state, _) = server_for(
+            "acme",
+            "Acme",
+            Router::new().route("/v1/chat/completions", post(refuses_stream_options)),
+        )
+        .await;
+        let events = provider
+            .stream(chat_with_a_read_pdf("acme-1"), CancellationToken::new())
+            .await
+            .unwrap()
+            .collect::<Vec<_>>()
+            .await;
+        assert!(events.iter().all(Result::is_ok), "{events:?}");
+        let requests = state.0.lock();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[1].get("stream_options").is_none());
+        assert!(
+            parts_of(&requests[1])
+                .iter()
+                .any(|part| part["type"] == "file"),
+            "the PDF is still sent"
+        );
     }
 
     const LONG_PDF: &str = "data:application/pdf;name=long.pdf;base64,JVBERi0xLjcK";
