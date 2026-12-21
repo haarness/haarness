@@ -2651,6 +2651,8 @@ else {
     uiSession?.dispose();
   });
   app.on("before-quit", () => {
+    // A sign-in still waiting for the browser ends with the app.
+    cancelAccountLogin();
     stopBillingWatch();
     notifications.dispose();
     voice.stop();

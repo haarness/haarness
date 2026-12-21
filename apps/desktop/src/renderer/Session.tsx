@@ -131,6 +131,7 @@ import { ChangePreview, ToolActivity } from "./ToolActivity";
 import { SpelledOut } from "./SpelledOut";
 import { shortenSpelled, spelledOutText } from "./display-text";
 import { Mark } from "./brand";
+import { forgetAfterSettled } from "./send-after-connect";
 import { ChatLoading } from "./ChatLoading";
 import { matchesShortcut, shortcutLabel, shortcutText } from "./search";
 import {
@@ -473,8 +474,8 @@ export function Session() {
   // below). When the welcome closes with a model to answer, the message goes,
   // if it is still the one in the box of the same chat; closed without one,
   // it stays unsent where it was. The model can follow the close by a moment
-  // (the catalog refresh, then the automatic choice), so a closed welcome
-  // waits a few seconds for it.
+  // (the newest model list, then the automatic choice), so a closed welcome
+  // waits for that list and then a few seconds more.
   const [sendAfterConnect, setSendAfterConnect] = createSignal<{
     owner: string;
     text: string;
@@ -482,11 +483,11 @@ export function Session() {
   }>();
   createEffect(() => {
     const pending = sendAfterConnect();
-    if (!pending || state.connect) return;
-    const forget = setTimeout(() => setSendAfterConnect(undefined), 3000);
-    onCleanup(() => clearTimeout(forget));
-    if (state.catalogLoading || !selectedModel()) return;
-    clearTimeout(forget);
+    if (!pending || state.connect || state.catalogLoading) return;
+    if (!selectedModel()) {
+      onCleanup(forgetAfterSettled(app.catalogsIn, () => setSendAfterConnect(undefined)));
+      return;
+    }
     setSendAfterConnect(undefined);
     untrack(() => {
       if (owner() !== pending.owner || draft().trim() !== pending.text) return;

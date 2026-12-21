@@ -2995,6 +2995,8 @@ function createApp(saved?: Preferences) {
     catalogs,
     /** Settles once an opening project's model choices are in. */
     catalogsSettled: () => catalogLoad ?? Promise.resolve(),
+    /** Settles once the newest model list read has, whichever started it. */
+    catalogsIn,
     settings,
     boot,
     ordered,
