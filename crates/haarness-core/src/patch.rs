@@ -232,15 +232,30 @@ fn begins_with(line: &str, header: &str) -> bool {
     begins(line, header) || begins(&plain_punctuation(line), &plain_punctuation(header))
 }
 
+/// Whether `line` holds the locator `header` as a whole: not inside a
+/// longer name at either end. `handle()` is whole in `def handle():`, and
+/// `class Foo` is not in `class FooBar:`.
+fn holds(line: &str, header: &str) -> bool {
+    let whole = |text: &str, header: &str| {
+        text.match_indices(header).any(|(at, _)| {
+            (!header.starts_with(in_a_name) || !text[..at].ends_with(in_a_name))
+                && (!header.ends_with(in_a_name)
+                    || !text[at + header.len()..].starts_with(in_a_name))
+        })
+    };
+    whole(line, header) || whole(&plain_punctuation(line), &plain_punctuation(header))
+}
+
 /// What an `@@` locator says about where a hunk is, read from a line on.
 #[derive(Debug, PartialEq, Eq)]
 enum Locator {
     /// The line it names: the first that is the locator once trimmed (or
     /// with its punctuation as ASCII), else the first that begins with it
-    /// (see [`begins_with`]), else the one line that contains it.
+    /// (see [`begins_with`]), else the one line that contains it, as a
+    /// whole (see [`holds`]).
     Names(usize),
     /// It is only part of each of these lines, so it names none of them: a
-    /// shorter name inside a longer one, or a comment that mentions it.
+    /// shorter name inside a longer one, or several lines that mention it.
     PartOf(Vec<usize>),
     /// No line from there on has it.
     Absent,
@@ -268,7 +283,7 @@ fn locate(lines: &[Line], from: usize, header: &str) -> Locator {
         .collect::<Vec<_>>();
     match containing.as_slice() {
         [] => Locator::Absent,
-        [line] => Locator::Names(*line),
+        [line] if holds(&lines[*line].text, header) => Locator::Names(*line),
         _ => Locator::PartOf(containing),
     }
 }
@@ -423,6 +438,13 @@ enum Placement {
     /// Its lines are at each of these lines, and nothing before it says
     /// which one it means, for this reason.
     Ambiguous(Vec<usize>, Unsaid),
+    /// Its lines are only at these lines, above the line its locator names
+    /// (`header`, at `line`).
+    BeforeLocator {
+        header: String,
+        line: usize,
+        starts: Vec<usize>,
+    },
 }
 
 /// Why nothing says which of a hunk's places it means.
@@ -433,8 +455,9 @@ enum Unsaid {
     LocatorAbsent(String),
     /// Its locator is only part of each of these lines.
     LocatorPartOf(String, Vec<usize>),
-    /// Its locator names this line, and its lines are not after it.
-    NotAfterLocator(String, usize),
+    /// Its locator names this line, which the hunks before it have passed,
+    /// and the block that line opens ends before its lines.
+    LocatorPassed(String, usize),
 }
 
 /// The lines a hunk's ' ' and '-' lines say the file has.
@@ -453,20 +476,29 @@ fn adds_text(body: &[HunkLine]) -> bool {
         .any(|line| matches!(line, HunkLine::Add(text) if !text.trim().is_empty()))
 }
 
-/// Where the hunk lines `body` go, looked for from `cursor`: from the line
-/// its `header` locator names, else from the cursor. An end-of-file hunk
-/// is tried only where its lines end the file.
+/// Where the hunk lines `body` go, looked for from `cursor`. An
+/// end-of-file hunk is tried only where its lines end the file.
 ///
 /// Its lines may be at several places. As GPT models are trained to write
 /// patches, the first place from where the search starts is the one meant
-/// when something says where the hunk is: the line its locator names, or,
-/// for a hunk without a locator, an earlier hunk or locator of the same
-/// file (`anchored`), after which the hunks follow the order of the file.
-/// A locator the hunks before it have passed counts as such a hunk. A hunk
-/// whose locator names no line (one the file does not have, or only part
-/// of several lines), or the first of its file with a bare `@@`, names no
-/// place, and several are refused rather than guessed. So is a hunk whose
-/// lines are not after the line its locator names.
+/// when something says where the hunk is:
+/// - A locator that names a line from the cursor on says the hunk is
+///   after it: the first place that reaches that line (a decorator above
+///   `def b():`) or is after it, else the first after the first line from
+///   the cursor that holds the locator (see [`holds`]). Places only above
+///   those are refused.
+/// - A hunk without a locator follows an earlier hunk or locator of the
+///   same file (`anchored`), after which the hunks follow the order of the
+///   file.
+/// - A locator that names a line the hunks before it have passed (`@@ def
+///   start():` again, for a second change in it) is such a hunk while its
+///   lines are still in the block that line opens: no line between them
+///   with text is indented as little as that line, or less.
+///
+/// Otherwise the locator names no place (the file does not have it, it is
+/// only part of several lines, or the block it names has ended), as a bare
+/// `@@` on the first hunk of a file does not: one place is taken, and
+/// several are refused rather than guessed.
 fn place(
     lines: &[Line],
     body: &[HunkLine],
@@ -482,34 +514,57 @@ fn place(
         let first = if end_of_file { last.max(from) } else { from };
         find_old(lines, &old, first, last, adds)
     };
+    let at = |(closeness, starts): (Closeness, Vec<usize>)| Placement::At {
+        start: starts[0],
+        closeness,
+    };
     let locator = header.map(|header| (header, locate(lines, cursor, header)));
-    // A locator the hunks before this one have passed (`@@ def start():`
-    // again, for a second change in it) still says the hunk follows them.
-    let passed = matches!(&locator, Some((header, Locator::Absent))
-        if cursor > 0 && locate(lines, 0, header) != Locator::Absent);
-    if let Some((_, Locator::Names(line))) = &locator
-        && let Some((closeness, starts)) = find(*line)
-    {
-        return Placement::At {
-            start: starts[0],
-            closeness,
+    if let Some((header, Locator::Names(line))) = locator {
+        // From where a place reaches the named line, then after the first
+        // line that holds the locator.
+        let reaching = cursor.max((line + 1).saturating_sub(old.len()));
+        let mention = (cursor..=line)
+            .find(|&index| holds(&lines[index].text, header))
+            .unwrap_or(line);
+        if let Some(found) = find(reaching).or_else(|| find(mention)) {
+            return at(found);
+        }
+        return match find(cursor) {
+            Some((_, starts)) => Placement::BeforeLocator {
+                header: header.to_owned(),
+                line,
+                starts,
+            },
+            None => Placement::Missing,
         };
     }
     let Some((closeness, starts)) = find(cursor) else {
         return Placement::Missing;
     };
-    if starts.len() == 1 || (anchored && (locator.is_none() || passed)) {
-        return Placement::At {
-            start: starts[0],
-            closeness,
-        };
-    }
     let unsaid = match locator {
+        None if anchored => return at((closeness, starts)),
         None => Unsaid::NoLocator,
-        Some((header, Locator::Absent)) => Unsaid::LocatorAbsent(header.to_owned()),
         Some((header, Locator::PartOf(named))) => Unsaid::LocatorPartOf(header.to_owned(), named),
-        Some((header, Locator::Names(line))) => Unsaid::NotAfterLocator(header.to_owned(), line),
+        // Absent from the cursor on: before it, it may name a line the hunks
+        // before this one have passed.
+        Some((header, _)) => match locate(lines, 0, header) {
+            Locator::Names(line) => {
+                let depth = indentation(&lines[line].text).len();
+                let in_block = lines[line + 1..starts[0]].iter().all(|between| {
+                    between.text.trim().is_empty() || indentation(&between.text).len() > depth
+                });
+                if anchored && in_block {
+                    return at((closeness, starts));
+                }
+                Unsaid::LocatorPassed(header.to_owned(), line)
+            }
+            Locator::PartOf(named) => Unsaid::LocatorPartOf(header.to_owned(), named),
+            Locator::Absent => Unsaid::LocatorAbsent(header.to_owned()),
+        },
     };
+    if starts.len() == 1 {
+        return at((closeness, starts));
+    }
     Placement::Ambiguous(starts, unsaid)
 }
 
@@ -722,17 +777,33 @@ pub fn apply_hunks(content: &str, hunks: &[Hunk]) -> Result<String, String> {
                         "its @@ line {header:?} is no line of the file, so it says nothing about which one it means. Write the @@ line as the file has the function or class line"
                     ),
                     Unsaid::LocatorPartOf(header, named) => format!(
-                        "its @@ line {header:?} is part of lines {}, and names none of them, so it says nothing about which one it means. Write the whole line it means as the file has it",
-                        line_numbers(&named)
+                        "its @@ line {header:?} is part of {}, so it says nothing about which one it means. Write the whole line it means as the file has it",
+                        if named.len() == 1 {
+                            format!("line {}, and does not name it", named[0] + 1)
+                        } else {
+                            format!("lines {}, and names none of them", line_numbers(&named))
+                        }
                     ),
-                    Unsaid::NotAfterLocator(header, line) => format!(
-                        "none of them is after the line its @@ line {header:?} names (line {}), so it says nothing about which one it means. Write the @@ line the hunk's lines come after",
+                    Unsaid::LocatorPassed(header, line) => format!(
+                        "its @@ line {header:?} names line {}, which the hunks before it have passed, and none of them is in the block it opens, so it says nothing about which one it means. Write the @@ line of the function or class they are in",
                         line + 1
                     ),
                 };
                 return Err(format!(
                     "hunk context is ambiguous ({} matches, at lines {}): {first_old:?}; {why}, or give more unchanged lines around the change",
                     starts.len(),
+                    line_numbers(&starts)
+                ));
+            }
+            Placement::BeforeLocator {
+                header,
+                line,
+                starts,
+            } => {
+                return Err(format!(
+                    "hunk context is not after the line its @@ line {header:?} names (line {}): {first_old:?} is at {} {}, above it. Write the @@ line of the function or class they are in",
+                    line + 1,
+                    if starts.len() == 1 { "line" } else { "lines" },
                     line_numbers(&starts)
                 ));
             }
@@ -1257,6 +1328,114 @@ five\n\
             )
             .unwrap()
             .ends_with("def stop():\n    go()\n\ndef restart():\n    again()\n")
+        );
+    }
+
+    /// Three functions with the same line, as the hunks below change them.
+    const RUNS: &str =
+        "def start():\n    go()\n\ndef stop():\n    go()\n\ndef restart():\n    go()\n";
+
+    #[test]
+    fn a_locator_the_hunks_before_have_passed_holds_only_inside_its_block() {
+        let first = "@@ def start():\n-    go()\n+    begin()\n";
+        let refused = |file: &str, second: &str, says: &str| {
+            let error = patched(file, &format!("{first}{second}")).unwrap_err();
+            assert!(error.contains("hunk context is ambiguous"), "{error}");
+            assert!(error.contains(says), "{error}");
+        };
+        // `start` has no second `go()`: the next ones are in `stop` and
+        // `restart`, outside the block `def start():` opens.
+        refused(
+            RUNS,
+            "@@ def start():\n-    go()\n+    again()\n",
+            "\"def start():\" names line 1, which the hunks before it have passed, and none of them is in the block it opens",
+        );
+        // The second locator was meant for `restart`.
+        refused(
+            "def start():\n    go()\n\ndef stop():\n    go()\n    done()\n\ndef restart():\n    go()\n    done()\n",
+            "@@ def start():\n     go()\n+    again()\n",
+            "which the hunks before it have passed",
+        );
+        // A locator only a comment above `start` holds.
+        refused(
+            &format!("# start here: the entry point\n{RUNS}"),
+            "@@ start here\n-    go()\n+    again()\n",
+            "\"start here\" names line 1, which the hunks before it have passed",
+        );
+        // A locator that is only part of two earlier lines names none.
+        refused(
+            &format!("# run it once\n# run it twice\n{RUNS}"),
+            "@@ run it\n-    go()\n+    again()\n",
+            "\"run it\" is part of lines 1, 2",
+        );
+        // The second change still in `start` goes there.
+        assert_eq!(
+            patched(
+                "def start():\n    go()\n\n    go()\n\ndef stop():\n    go()\n",
+                &format!("{first}@@ def start():\n-    go()\n+    again()\n"),
+            )
+            .unwrap(),
+            "def start():\n    begin()\n\n    again()\n\ndef stop():\n    go()\n"
+        );
+        // So does one in a block of braces.
+        assert_eq!(
+            patched(
+                "fn start() {\n    go();\n    go();\n}\n\nfn stop() {\n    go();\n}\n",
+                "@@ fn start() {\n-    go();\n+    begin();\n@@ fn start() {\n-    go();\n+    again();\n",
+            )
+            .unwrap(),
+            "fn start() {\n    begin();\n    again();\n}\n\nfn stop() {\n    go();\n}\n"
+        );
+    }
+
+    #[test]
+    fn a_hunk_before_the_line_its_locator_names_goes_only_where_it_reaches_that_line() {
+        // `go()` is in `a`, above `def b():`: not where the locator says.
+        let error = patched(
+            "def a():\n    go()\ndef b():\n    pass\n",
+            "@@ def b():\n-    go()\n+    stop()\n",
+        )
+        .unwrap_err();
+        assert!(
+            error.starts_with(
+                "hunk context is not after the line its @@ line \"def b():\" names (line 3): \"    go()\" is at line 2, above it"
+            ),
+            "{error}"
+        );
+        // A decorator above `def b():` runs into the line it names.
+        assert_eq!(
+            patched(
+                "def a():\n    go()\n\n@cache\ndef b():\n    pass\n",
+                "@@ def b():\n-@cache\n+@lru_cache\n def b():\n",
+            )
+            .unwrap(),
+            "def a():\n    go()\n\n@lru_cache\ndef b():\n    pass\n"
+        );
+    }
+
+    #[test]
+    fn one_line_that_holds_a_locator_inside_a_longer_name_does_not_name_it() {
+        let error = patched(
+            "class FooBar:\n    x = 1\nclass Baz:\n    x = 1\n",
+            "@@ class Foo\n-    x = 1\n+    x = 2\n",
+        )
+        .unwrap_err();
+        assert!(
+            error.starts_with("hunk context is ambiguous (2 matches, at lines 2, 4)"),
+            "{error}"
+        );
+        assert!(
+            error.contains("\"class Foo\" is part of line 1,"),
+            "{error}"
+        );
+        // A whole name in one line still names it.
+        assert_eq!(
+            patched(
+                "# x\n    return None\ndef handle():\n    return None\n",
+                "@@ handle()\n-    return None\n+    return 1\n"
+            )
+            .unwrap(),
+            "# x\n    return None\ndef handle():\n    return 1\n"
         );
     }
 

@@ -19,6 +19,13 @@ checks each call's result as the chat records it (`is_error` included):
   name, and one that is only part of several lines, or a later hunk's
   misspelt one, is refused with the lines the hunk could mean; nothing is
   written.
+- passed locators: a second `@@ def start():` for a second change in
+  `start` applies there; one whose lines are past the end of `start` (in
+  `stop` and `restart`), a locator only a comment before the cursor holds
+  or one that is part of two earlier lines are refused, and nothing is
+  written. A hunk whose lines are only above the line its locator names
+  is refused; one that reaches it (a decorator) applies. A locator held
+  only inside a longer name in one line names no line.
 - indentation: a hunk indented two spaces a level where the file has four
   is refused when it adds lines (how deep they go is unsure), and the file
   is left as it was.
@@ -193,6 +200,46 @@ try:
     assert misspelt["is_error"] and "is no line of the file" in misspelt["output"], misspelt
     assert (workspace / "runs.py").read_text().count("go()") == 3, (workspace / "runs.py").read_text()
     ok("apply_patch locators name whole names, and a locator that names no line steers no hunk")
+
+    # passed locators
+    thread = chat()
+    runs = "def start():\n    go()\n\ndef stop():\n    go()\n\ndef restart():\n    go()\n"
+    begin = "@@ def start():\n-    go()\n+    begin()\n"
+
+    def patch(name, hunks):
+        return call(thread, "apply_patch", {"input": (
+            f"*** Begin Patch\n*** Update File: {name}\n{hunks}*** End Patch\n")})
+
+    def refused(name, text, hunks, says):
+        (workspace / name).write_text(text)
+        result = patch(name, hunks)
+        assert result["is_error"] and says in result["output"], result
+        assert (workspace / name).read_text() == text, (workspace / name).read_text()
+
+    refused("runs.py", runs, begin + "@@ def start():\n-    go()\n+    again()\n",
+            "names line 1, which the hunks before it have passed, and none of them is in the block it opens")
+    refused("runs.py", runs.replace("    go()\n\ndef restart", "    go()\n    done()\n\ndef restart") + "    done()\n",
+            begin + "@@ def start():\n     go()\n+    again()\n", "which the hunks before it have passed")
+    refused("runs.py", "# start here: the entry point\n" + runs,
+            begin + "@@ start here\n-    go()\n+    again()\n",
+            "\"start here\" names line 1, which the hunks before it have passed")
+    refused("runs.py", "# run it once\n# run it twice\n" + runs,
+            begin + "@@ run it\n-    go()\n+    again()\n", "\"run it\" is part of lines 1, 2")
+    refused("ab.py", "def a():\n    go()\ndef b():\n    pass\n", "@@ def b():\n-    go()\n+    stop()\n",
+            "is not after the line its @@ line \"def b():\" names (line 3): \"    go()\" is at line 2, above it")
+    refused("foo.py", "class FooBar:\n    x = 1\nclass Baz:\n    x = 1\n", "@@ class Foo\n-    x = 1\n+    x = 2\n",
+            "\"class Foo\" is part of line 1, and does not name it")
+    (workspace / "runs.py").write_text("def start():\n    go()\n\n    go()\n\ndef stop():\n    go()\n")
+    second = patch("runs.py", begin + "@@ def start():\n-    go()\n+    again()\n")
+    assert not second["is_error"], second
+    assert (workspace / "runs.py").read_text() == \
+        "def start():\n    begin()\n\n    again()\n\ndef stop():\n    go()\n", (workspace / "runs.py").read_text()
+    (workspace / "ab.py").write_text("def a():\n    go()\n\n@cache\ndef b():\n    pass\n")
+    decorated = patch("ab.py", "@@ def b():\n-@cache\n+@lru_cache\n def b():\n")
+    assert not decorated["is_error"], decorated
+    assert (workspace / "ab.py").read_text() == "def a():\n    go()\n\n@lru_cache\ndef b():\n    pass\n", \
+        (workspace / "ab.py").read_text()
+    ok("apply_patch takes a passed locator only inside its block, and a named line only from where a hunk reaches it")
 
     # indentation
     thread = chat()
