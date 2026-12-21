@@ -390,3 +390,24 @@ test("a disposed page refuses commands and stops listening", async () => {
     /Browser tab was closed/,
   );
 });
+
+test("a wait for text looks again when a navigation replaces the document it was reading", async () => {
+  const { page: tab, cdp } = page();
+  await tab.ready;
+  let reads = 0;
+  cdp.handlers["Runtime.evaluate"] = () => {
+    reads += 1;
+    if (reads === 1) throw new Error("Execution context was destroyed.");
+    return { result: { value: true } };
+  };
+  await tab.execute({ action: { type: "wait", tabID, condition: "text", text: "Thanks", timeoutMs: 2_000 }, files: [] }, signal());
+  assert.equal(reads, 2);
+  // Any other failure still ends the wait.
+  cdp.handlers["Runtime.evaluate"] = () => {
+    throw new Error("Object reference chain is too long");
+  };
+  await assert.rejects(
+    tab.execute({ action: { type: "wait", tabID, condition: "text", text: "Thanks", timeoutMs: 2_000 }, files: [] }, signal()),
+    /browser.wait failed/,
+  );
+});

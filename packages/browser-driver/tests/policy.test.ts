@@ -38,6 +38,11 @@ const casePolicy = {
 test("URLs normalise to HTTP(S) or about:blank", () => {
   assert.equal(normalizeURL("example.test/a"), "https://example.test/a");
   assert.equal(normalizeURL("localhost:3000"), "http://localhost:3000");
+  // Servers on this computer and the local network answer plain HTTP.
+  for (const local of ["0.0.0.0:8000", "192.168.1.20:5173/a", "10.0.0.2", "172.20.0.3:80", "app.localhost:3000", "printer.local", "[::1]:8080", "host.docker.internal:3000"])
+    assert.equal(normalizeURL(local), `http://${local}`, local);
+  for (const remote of ["172.32.0.1", "8.8.8.8", "example.local.test", "localhost.example.com"])
+    assert.equal(normalizeURL(remote), `https://${remote}`, remote);
   assert.equal(normalizeURL(" "), "about:blank");
   assert.throws(() => normalizeURL("file:///etc/passwd"), /Only HTTP, HTTPS, and about:blank/);
   assert.equal(destinationOrigin("https://user:pw@example.test/"), undefined);

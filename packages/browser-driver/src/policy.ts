@@ -40,12 +40,30 @@ export function destinationOrigin(input: string) {
   return target && !target.credentials ? target.origin : undefined;
 }
 
+/**
+ * Whether a typed address without a scheme on `host` is reached over plain
+ * HTTP, as servers on this computer or the local network serve: localhost
+ * and its subdomains, loopback, 0.0.0.0, private and link-local IPv4
+ * addresses, mDNS `.local` names and Docker's host. The server reads typed
+ * addresses the same way (crates/haarness-server/src/browser.rs).
+ */
+function plainHttpHost(host: string) {
+  if (["localhost", "[::1]", "host.docker.internal"].includes(host)) return true;
+  if (host.endsWith(".localhost") || host.endsWith(".local")) return true;
+  const ip = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (!ip || ip.slice(1).some((part) => Number(part) > 255)) return false;
+  const [a, b] = [Number(ip[1]), Number(ip[2])];
+  return (
+    a === 127 || a === 10 || a === 0 ||
+    (a === 192 && b === 168) || (a === 172 && b >= 16 && b <= 31) || (a === 169 && b === 254)
+  );
+}
+
 export function normalizeURL(input: string) {
   const value = input.trim() || "about:blank";
-  const local =
-    /^(?:localhost|127(?:\.\d{1,3}){3}|\[::1\])(?::\d+)?(?:[/?#]|$)/i.test(
-      value,
-    );
+  const authority = value.split(/[/?#]/, 1)[0];
+  const host = (authority.startsWith("[") ? authority.replace(/\].*$/, "]") : authority.split(":", 1)[0]).toLowerCase();
+  const local = plainHttpHost(host);
   const url =
     value === "about:blank" || /^[a-z][a-z\d+.-]*:\/\//i.test(value)
       ? value

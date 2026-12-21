@@ -552,13 +552,34 @@ fn destination_origin(method: &str, args: &Value) -> Option<String> {
         host.split(':').next().unwrap_or_default()
     }
     .to_ascii_lowercase();
-    let local = host == "localhost"
-        || host == "[::1"
-        || (host.starts_with("127.") && host.split('.').count() == 4);
     web_origin(&format!(
         "{}://{value}",
-        if local { "http" } else { "https" }
+        if plain_http_host(&host) {
+            "http"
+        } else {
+            "https"
+        }
     ))
+}
+
+/// Whether a typed address without a scheme on `host` (lowercase; an IPv6
+/// address without its closing `]`) is reached over plain HTTP, as servers
+/// on this computer or the local network serve: `localhost` and its
+/// subdomains, loopback, `0.0.0.0`, private and link-local IPv4 addresses,
+/// mDNS `.local` names and Docker's host. Desktop's `normalizeURL` reads
+/// typed addresses the same way.
+fn plain_http_host(host: &str) -> bool {
+    if matches!(host, "localhost" | "[::1" | "host.docker.internal")
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+    {
+        return true;
+    }
+    let Ok(ip) = host.parse::<std::net::Ipv4Addr>() else {
+        return false;
+    };
+    let [a, ..] = ip.octets();
+    ip.is_loopback() || ip.is_private() || ip.is_link_local() || a == 0
 }
 
 /// Whether `origin` is the `www.` twin of `primary` (one adds or strips a
@@ -2166,6 +2187,33 @@ impl Tool for BrowserTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A typed address without a scheme on this computer or the local
+    /// network is plain HTTP, as Desktop opens it; any other is HTTPS.
+    #[test]
+    fn local_addresses_without_a_scheme_are_plain_http() {
+        let origin = |url: &str| destination_origin("navigate", &json!({"url": url}));
+        for (typed, expected) in [
+            ("localhost:3000", "http://localhost:3000"),
+            ("0.0.0.0:8000/a", "http://0.0.0.0:8000"),
+            ("192.168.1.20:5173", "http://192.168.1.20:5173"),
+            ("10.0.0.2", "http://10.0.0.2"),
+            ("172.20.0.3:80", "http://172.20.0.3"),
+            ("app.localhost:3000", "http://app.localhost:3000"),
+            ("printer.local", "http://printer.local"),
+            ("[::1]:8080", "http://[::1]:8080"),
+            (
+                "host.docker.internal:3000",
+                "http://host.docker.internal:3000",
+            ),
+            ("172.32.0.1", "https://172.32.0.1"),
+            ("example.test/a", "https://example.test"),
+            ("localhost.example.com", "https://localhost.example.com"),
+        ] {
+            assert_eq!(origin(typed).as_deref(), Some(expected), "{typed}");
+        }
+    }
+
     /// A valid 1×1 PNG (for the Unix-only capture test).
     #[cfg(unix)]
     const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";

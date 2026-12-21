@@ -82,6 +82,14 @@ function originResource(url: string, securityOrigin?: string) {
   return destinationOrigin(url) ?? url;
 }
 
+/** Whether a DevTools error says the document it read went away mid-call. */
+function documentReplaced(error: unknown) {
+  const message = error instanceof Error ? error.message : String(error);
+  return /Execution context was destroyed|Cannot find context with specified id|Inspected target navigated or closed/i.test(
+    message,
+  );
+}
+
 export function createPage<F extends Browser.HostFile = Browser.HostFile>(
   surface: PageSurface,
   cdp: CdpTransport,
@@ -687,15 +695,23 @@ export function createPage<F extends Browser.HostFile = Browser.HostFile>(
               throw new Error(
                 "Frame context is unavailable. Call browser.frames({tabID}) and use a frameID from this tab.",
               );
-            const value = await cdp.send(
-              "Runtime.evaluate",
-              {
-                expression: `document.body?.innerText.includes(${JSON.stringify(action.text)}) ?? false`,
-                returnByValue: true,
-                contextId: context?.id,
-              },
-              context?.sessionID,
-            );
+            const value = await cdp
+              .send(
+                "Runtime.evaluate",
+                {
+                  expression: `document.body?.innerText.includes(${JSON.stringify(action.text)}) ?? false`,
+                  returnByValue: true,
+                  contextId: context?.id,
+                },
+                context?.sessionID,
+              )
+              .catch((error: unknown) => {
+                // A navigation replaced the document while it was read: the
+                // next look reads the new one, as the wait is often for it.
+                if (documentReplaced(error)) return undefined;
+                throw error;
+              });
+            if (!value) return false;
             return (
               Boolean(value.result.value) === (action.condition === "text")
             );
