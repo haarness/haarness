@@ -25,6 +25,9 @@ pub const SCOPE: &str = "account workspaces billing keys offline_access";
 pub const CLIENT_ID: &str = "haarness-cli";
 /// Production Haarness Cloud.
 pub const PRODUCTION_API_URL: &str = "https://haarness.ai";
+/// The generation of the last completed sign-in (`login-generation` is the
+/// one under way, which a newer sign-in or a sign-out replaces).
+const SIGNED_IN_GENERATION: &str = "signed-in-generation";
 /// The local Cloud stack that `haarness-cloud/scripts/dev-up.sh` starts. Building with
 /// `HAARNESS_CLOUD_DEV_API_URL` (and `HAARNESS_CLOUD_DEV_WEB_ORIGIN` for a separate web dev
 /// server) bakes in another local stack.
@@ -154,10 +157,12 @@ impl Config {
         safe_url(PRODUCTION_API_URL).is_ok_and(|production| production == self.api_url)
     }
     /// Names the current sign-in without revealing anything about it: it
-    /// changes when someone signs in again (perhaps as someone else) or
-    /// another API key is set, never when the tokens are renewed. `None`
-    /// signed out.
-    pub fn sign_in_id(&self) -> Option<String> {
+    /// changes when a sign-in completes (perhaps as someone else) or another
+    /// API key is set, never when the tokens are renewed or a sign-in is
+    /// opened and abandoned. `salt` (the install's id) makes the name differ
+    /// from one computer to the next, so it never tells which key was used.
+    /// `None` signed out.
+    pub fn sign_in_id(&self, salt: &str) -> Option<String> {
         use sha2::{Digest as _, Sha256};
         if !self.signed_in() {
             return None;
@@ -166,10 +171,10 @@ impl Config {
             Some(key) => format!("key {key}"),
             None => format!(
                 "login {}",
-                fs::read_to_string(self.config_dir.join("login-generation")).unwrap_or_default()
+                fs::read_to_string(self.config_dir.join(SIGNED_IN_GENERATION)).unwrap_or_default()
             ),
         };
-        let digest = Sha256::digest(format!("{}\n{which}", self.api_url));
+        let digest = Sha256::digest(format!("{salt}\n{}\n{which}", self.api_url));
         Some(digest[..8].iter().map(|byte| format!("{byte:02x}")).collect())
     }
     pub fn selected_account(&self) -> Option<String> {
@@ -573,6 +578,7 @@ impl Client {
         }
         let _lock = self.config.lock().await?;
         let _ = fs::remove_file(self.config.config_dir.join("login-generation"));
+        let _ = fs::remove_file(self.config.config_dir.join(SIGNED_IN_GENERATION));
         let stored = credentials::load(&self.config.path())?;
         credentials::delete(&self.config.path())?;
         let _ = fs::remove_file(self.config.config_dir.join("account.json"));
@@ -845,6 +851,10 @@ impl Login {
         }
         credentials::save(&client.config.path(), &c)?;
         let _ = fs::remove_file(client.config.config_dir.join("account.json"));
+        // Names this sign-in (`Config::sign_in_id`) now that it is complete;
+        // it only names it for usage statistics, so a failure is not the
+        // sign-in's.
+        let _ = fs::write(client.config.config_dir.join(SIGNED_IN_GENERATION), &self.generation);
         Ok(())
     }
 }
@@ -876,22 +886,26 @@ mod tests {
             std::env::temp_dir().join(format!("haarness-sign-in-{}", uuid::Uuid::now_v7()));
         fs::create_dir_all(&directory).unwrap();
         let config = Config::new("http://127.0.0.1:18080", directory.clone(), CLIENT_ID).unwrap();
-        assert_eq!(config.sign_in_id(), None, "signed out");
+        let id = |config: &Config| config.sign_in_id("install-1");
+        assert_eq!(id(&config), None, "signed out");
         fs::write(directory.join("credentials.json"), "{}").unwrap();
-        fs::write(directory.join("login-generation"), "first").unwrap();
-        let first = config.sign_in_id().unwrap();
+        fs::write(directory.join(SIGNED_IN_GENERATION), "first").unwrap();
+        let first = id(&config).unwrap();
         assert_eq!(first.len(), 16);
-        // Renewed tokens are the same sign-in.
+        // Renewed tokens are the same sign-in, and so is one only begun.
         fs::write(directory.join("credentials.json"), "{\"renewed\":true}").unwrap();
-        assert_eq!(config.sign_in_id().as_ref(), Some(&first));
+        fs::write(directory.join("login-generation"), "begun").unwrap();
+        assert_eq!(id(&config).as_ref(), Some(&first));
         // Signing in again, perhaps as someone else, is another.
-        fs::write(directory.join("login-generation"), "second").unwrap();
-        let second = config.sign_in_id().unwrap();
+        fs::write(directory.join(SIGNED_IN_GENERATION), "second").unwrap();
+        let second = id(&config).unwrap();
         assert_ne!(second, first);
         assert!(!second.contains("second"));
         let key = config.clone().with_api_key("hck_example".into()).unwrap();
-        assert_ne!(key.sign_in_id().as_ref(), Some(&second));
-        assert!(!key.sign_in_id().unwrap().contains("example"));
+        assert_ne!(id(&key).as_ref(), Some(&second));
+        assert!(!id(&key).unwrap().contains("example"));
+        // Another computer names the same key otherwise.
+        assert_ne!(key.sign_in_id("install-2"), id(&key));
         let _ = fs::remove_dir_all(&directory);
     }
 

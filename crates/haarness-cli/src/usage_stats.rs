@@ -276,6 +276,11 @@ struct State {
     /// to, or `SIGNED_OUT`. Haarness 0.1.27 and earlier did not keep it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sent_as: Option<String>,
+    /// When a report last went out as each sign-in of the last six hours
+    /// (`sent_as` among them): servers on this computer signed in otherwise
+    /// each send as themselves once, not in turns at every check.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    sent_as_at: std::collections::BTreeMap<String, DateTime<Utc>>,
 }
 
 /// What asks for a report.
@@ -293,15 +298,17 @@ pub(crate) enum Trigger {
 /// due when none was ever sent, when the last is six hours old, or when the
 /// person signed in to Haarness Cloud after it (perhaps as someone else), so
 /// the install is linked to their account now and not hours later. A failed
-/// attempt holds the next one back for `RETRY_AFTER`. `signed_in_as`: the
-/// current sign-in, if any. See also `idle_since_empty`.
+/// attempt holds the next scheduled one back for `RETRY_AFTER`. `signed_in_as`:
+/// the current sign-in, if any. See also `idle_since_empty`.
 fn due(state: &State, now: DateTime<Utc>, signed_in_as: Option<&str>, trigger: Trigger) -> bool {
     if trigger == Trigger::Asked {
         return true;
     }
-    if state
-        .last_failure_at
-        .is_some_and(|at| now - at < RETRY_AFTER)
+    // A sign-in made just now shows that Cloud answers: its report goes at once.
+    if trigger == Trigger::Schedule
+        && state
+            .last_failure_at
+            .is_some_and(|at| now - at < RETRY_AFTER)
     {
         return false;
     }
@@ -312,13 +319,24 @@ fn due(state: &State, now: DateTime<Utc>, signed_in_as: Option<&str>, trigger: T
         return true;
     }
     match (signed_in_as, state.sent_as.as_deref()) {
-        (Some(now_as), Some(sent_as)) => now_as != sent_as,
+        (Some(now_as), Some(sent_as)) if now_as != sent_as => {
+            trigger == Trigger::SignIn
+                // Another server on this computer may be signed in otherwise
+                // (an API key in its environment, another Cloud): a scheduled
+                // check sends as this sign-in only if it has not gone out in
+                // six hours.
+                || state
+                    .sent_as_at
+                    .get(now_as)
+                    .is_none_or(|at| now - *at >= UPLOAD_EVERY)
+        }
         // A report from 0.1.27 or earlier does not say whom it was sent as.
         // Signed in then, it carried the account, so a scheduled check sends
         // nothing extra; a sign-in made just now is linked at once.
         (Some(_), None) => trigger == Trigger::SignIn,
-        // Signed out since: the next report waits its turn.
-        (None, _) => false,
+        // Sent as this sign-in already, or signed out since: the next report
+        // waits its turn.
+        (Some(_), Some(_)) | (None, _) => false,
     }
 }
 
@@ -362,10 +380,30 @@ fn history_mark(data: &Path) -> u64 {
     mark
 }
 
-fn signed_in_as() -> Option<String> {
+/// Notes a report that went out at `now` as `signed_in_as`.
+fn record_sent(state: &mut State, now: DateTime<Utc>, signed_in_as: Option<&str>) {
+    state.last_upload_at = Some(now);
+    state.last_error = None;
+    state.last_failure_at = None;
+    state.checked_empty_at = None;
+    state.empty_history = None;
+    let sent_as = signed_in_as.unwrap_or(SIGNED_OUT).to_owned();
+    state.sent_as_at.insert(sent_as.clone(), now);
+    state.sent_as_at.retain(|_, at| now - *at < UPLOAD_EVERY);
+    state.sent_as = Some(sent_as);
+}
+
+/// The current sign-in to Haarness Cloud, named for this install
+/// (`haarness_account::Config::sign_in_id`), if any.
+fn signed_in_as(data: &Path) -> Option<String> {
+    // Read without writing the state at every check; created the first time.
+    let install = match read_state(data).install_id {
+        Some(install) => install,
+        None => install_id(data).ok()?,
+    };
     haarness_account::Config::from_env()
         .ok()
-        .and_then(|config| config.sign_in_id())
+        .and_then(|config| config.sign_in_id(&install))
 }
 
 fn directory(data: &Path) -> PathBuf {
@@ -824,7 +862,7 @@ pub(crate) async fn upload(data: &Path, config_dir: &Path, trigger: Trigger) -> 
     if !setting(config_dir).enabled {
         return Ok(Outcome::Off);
     }
-    let signed_in_as = signed_in_as();
+    let signed_in_as = signed_in_as(data);
     // Only the state file (and, idle, file times) is read unless a report is due.
     let not_due = |now: DateTime<Utc>| {
         let state = read_state(data);
@@ -849,14 +887,14 @@ pub(crate) async fn upload(data: &Path, config_dir: &Path, trigger: Trigger) -> 
     if not_due(now) {
         return Ok(Outcome::NotDue);
     }
+    // The history as it is before the read: a chat written during the read
+    // is not taken as read.
+    let mark = history_mark(data);
     let result = send(data, now).await;
     match result {
         // Nothing is marked sent: the first activity is reported at a later
         // check, not six hours after an empty one.
         Ok(None) => {
-            // Read after the check, so what the check itself touched does not
-            // count as new activity.
-            let mark = history_mark(data);
             with_state(data, |state| {
                 state.checked_empty_at = Some(now);
                 state.empty_history = Some(mark);
@@ -864,14 +902,7 @@ pub(crate) async fn upload(data: &Path, config_dir: &Path, trigger: Trigger) -> 
             Ok(Outcome::Nothing)
         }
         Ok(Some((days, linked))) => {
-            with_state(data, |state| {
-                state.last_upload_at = Some(now);
-                state.last_error = None;
-                state.last_failure_at = None;
-                state.checked_empty_at = None;
-                state.empty_history = None;
-                state.sent_as = Some(signed_in_as.unwrap_or_else(|| SIGNED_OUT.to_owned()));
-            })?;
+            with_state(data, |state| record_sent(state, now, signed_in_as.as_deref()))?;
             Ok(Outcome::Sent { days, linked })
         }
         Err(error) => {
@@ -1476,22 +1507,49 @@ mod tests {
         assert!(due(&state, now, Some("a"), Trigger::SignIn));
     }
 
-    /// An install that cannot reach Cloud tries twice an hour, not at every
-    /// check, whatever made the report due; asked for, it goes at once.
+    /// Two servers on this computer signed in differently (Desktop's sign-in,
+    /// and a shell with HAARNESS_API_KEY or another Cloud) share one state:
+    /// on their scheduled checks they do not take turns sending. A sign-in
+    /// made just now still goes out at once.
     #[test]
-    fn a_failed_attempt_holds_the_next_back_for_half_an_hour() {
+    fn two_servers_signed_in_differently_send_once_each_not_at_every_check() {
+        let start = Utc::now();
+        let mut state = State::default();
+        let mut reports = std::collections::BTreeMap::<&str, usize>::new();
+        // Each server checks every five minutes, for an hour.
+        for check in 0..24 {
+            let now = start + Duration::minutes(5 * (check / 2));
+            let id = if check % 2 == 0 { "a" } else { "b" };
+            if due(&state, now, Some(id), Trigger::Schedule) {
+                *reports.entry(id).or_default() += 1;
+                record_sent(&mut state, now, Some(id));
+            }
+        }
+        assert_eq!((reports.get("a"), reports.get("b")), (Some(&1), Some(&1)));
+        let hour = start + Duration::hours(1);
+        assert!(due(&state, hour, Some("a"), Trigger::SignIn));
+        assert!(due(&state, hour, Some("c"), Trigger::Schedule), "not sent as c yet");
+        // Six hours on, the next goes out as usual.
+        assert!(due(&state, start + Duration::hours(6), Some("a"), Trigger::Schedule));
+    }
+
+    /// An install that cannot reach Cloud tries twice an hour, not at every
+    /// check, whatever made the report due. A sign-in made just now (Cloud
+    /// has just answered) and asking for one go at once.
+    #[test]
+    fn a_failed_attempt_holds_the_next_scheduled_one_back_for_half_an_hour() {
         let now = Utc::now();
         let failed = |state: State, minutes: i64| State {
             last_failure_at: Some(now - Duration::minutes(minutes)),
             last_error: Some("Haarness Cloud answered 503 Service Unavailable".into()),
             ..state
         };
-        for trigger in [Trigger::Schedule, Trigger::SignIn] {
-            assert!(!due(&failed(State::default(), 5), now, None, trigger), "never sent");
-            assert!(!due(&failed(sent(now, 7 * 60, Some(SIGNED_OUT)), 29), now, Some("a"), trigger));
-            assert!(!due(&failed(sent(now, 60, Some(SIGNED_OUT)), 5), now, Some("a"), trigger));
-            assert!(due(&failed(sent(now, 7 * 60, Some(SIGNED_OUT)), 30), now, None, trigger));
-        }
+        let trigger = Trigger::Schedule;
+        assert!(!due(&failed(State::default(), 5), now, None, trigger), "never sent");
+        assert!(!due(&failed(sent(now, 7 * 60, Some(SIGNED_OUT)), 29), now, Some("a"), trigger));
+        assert!(!due(&failed(sent(now, 60, Some(SIGNED_OUT)), 5), now, Some("a"), trigger));
+        assert!(due(&failed(sent(now, 7 * 60, Some(SIGNED_OUT)), 30), now, None, trigger));
+        assert!(due(&failed(sent(now, 60, Some(SIGNED_OUT)), 5), now, Some("a"), Trigger::SignIn));
         assert!(due(&failed(State::default(), 1), now, None, Trigger::Asked));
     }
 
@@ -1567,6 +1625,52 @@ mod tests {
             }));
         } else {
             // Turned off in this environment (HAARNESS_TELEMETRY, DO_NOT_TRACK).
+            assert_eq!(outcome, Outcome::Off);
+        }
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    /// The mark kept after an empty check is the history as it was before
+    /// the check read it, so a chat written during the read is not taken as
+    /// read. Reading a closed database leaves a write-ahead log beside it:
+    /// that costs one more read, after which the checks look at file times
+    /// only.
+    #[tokio::test]
+    async fn an_empty_check_keeps_the_history_mark_from_before_its_read() {
+        let directory =
+            std::env::temp_dir().join(format!("haarness-usage-{}", uuid::Uuid::now_v7()));
+        let (data, config) = (directory.join("data"), directory.join("config"));
+        fs::create_dir_all(&config).unwrap();
+        let workspace = data.join("workspaces").join("w1");
+        fs::create_dir_all(&workspace).unwrap();
+        {
+            let database = rusqlite::Connection::open(workspace.join("haarness.db")).unwrap();
+            database.pragma_update(None, "journal_mode", "WAL").unwrap();
+            database.execute_batch("CREATE TABLE notes (text TEXT)").unwrap();
+        }
+        fs::File::options()
+            .write(true)
+            .open(workspace.join("haarness.db"))
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000))
+            .unwrap();
+        let before = history_mark(&data);
+        let outcome = upload(&data, &config, Trigger::Schedule).await.unwrap();
+        if setting(&config).enabled {
+            assert_eq!(outcome, Outcome::Nothing);
+            assert_eq!(read_state(&data).empty_history, Some(before));
+            if history_mark(&data) != before {
+                // The read left its log: one more read.
+                assert_eq!(
+                    upload(&data, &config, Trigger::Schedule).await.unwrap(),
+                    Outcome::Nothing
+                );
+            }
+            assert_eq!(
+                upload(&data, &config, Trigger::Schedule).await.unwrap(),
+                Outcome::NotDue
+            );
+        } else {
             assert_eq!(outcome, Outcome::Off);
         }
         let _ = fs::remove_dir_all(&directory);

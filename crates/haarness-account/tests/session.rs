@@ -585,3 +585,47 @@ async fn an_early_renewal_cloud_cannot_answer_keeps_the_token_that_still_works()
     server.abort();
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// The sign-in id changes when a sign-in completes, not when one starts: a
+/// sign-in opened and then abandoned leaves the current one named as it was.
+#[tokio::test]
+async fn an_abandoned_sign_in_leaves_the_sign_in_named_as_it_was() {
+    let app = Router::new()
+        .route(
+            "/oauth/device_authorization",
+            post(|| async {
+                Json(json!({"device_code": "dc-1", "user_code": "ABCD-EFGH",
+                    "verification_uri_complete": "http://127.0.0.1/device?code=ABCD-EFGH",
+                    "expires_in": 60, "interval": 1}))
+            }),
+        )
+        .route(
+            "/oauth/token",
+            post(|| async {
+                Json(json!({"access_token": "access", "refresh_token": "refresh", "expires_in": 600}))
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dir = std::env::temp_dir().join(format!("haarness-account-test-{}", uuid::Uuid::now_v7()));
+    let config = Config::new(
+        &format!("http://{}", listener.local_addr().unwrap()),
+        dir.clone(),
+        "haarness-cli",
+    )
+    .unwrap();
+    let server = tokio::spawn(async { axum::serve(listener, app).await.unwrap() });
+    let client = Client::new(config.clone()).unwrap();
+    let sign_in = || async {
+        client.begin_login(true).await.unwrap().finish().await.unwrap();
+    };
+
+    sign_in().await;
+    let first = config.sign_in_id("install").unwrap();
+    // Opened, then the browser closed.
+    drop(client.begin_login(false).await.unwrap());
+    assert_eq!(config.sign_in_id("install").as_ref(), Some(&first));
+    sign_in().await;
+    assert_ne!(config.sign_in_id("install").as_ref(), Some(&first), "signed in again");
+    server.abort();
+    std::fs::remove_dir_all(dir).unwrap();
+}
