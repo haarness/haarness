@@ -316,15 +316,118 @@ fn billing_place(client: &Client) -> String {
 /// Say what an exhausted Cloud balance means for the person reading it. The
 /// router's 402 reads `[insufficient_credits] insufficient credits: unit
 /// Nanos requested …`, which is accounting, not advice. `place` says where
-/// Billing is ([`billing_place`]).
-fn readable(error: CoreError, place: &str) -> CoreError {
-    readable_with(error, place)
+/// Billing is ([`billing_place`]); `refused` names the model asked for and
+/// the models listed, for the words to name them.
+fn readable(error: CoreError, place: &str, refused: Refused<'_>) -> CoreError {
+    readable_with(error, place, refused)
 }
 
 /// [`readable`] for a Cloud workspace's own `router` provider, whose chat is
 /// read in a browser or on a phone as often as in a terminal.
+#[cfg(test)]
 pub(crate) fn readable_router(error: CoreError) -> CoreError {
-    readable_with(error, " in Haarness Cloud")
+    readable_router_for(error, Refused::default())
+}
+
+/// [`readable`] for a Cloud workspace's own `router` provider, whose chat is
+/// read in a browser or on a phone as often as in a terminal, knowing the
+/// model refused and the models listed.
+pub(crate) fn readable_router_for(error: CoreError, refused: Refused<'_>) -> CoreError {
+    readable_with(error, " in Haarness Cloud", refused)
+}
+
+/// The request a refusal answered: its model, and the provider's models, whose
+/// names the words use ("GPT-6.3 Astra" rather than `openai/gpt-6.3-astra`).
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Refused<'a> {
+    pub model: Option<&'a str>,
+    pub models: &'a [haarness_protocol::ModelInfo],
+}
+
+impl Refused<'_> {
+    /// `id`'s name as the model list gives it, else as Haarness knows it.
+    fn name(&self, id: &str) -> String {
+        haarness_protocol::model_display_name(
+            id,
+            self.models
+                .iter()
+                .find(|model| model.id == id)
+                .map(|model| model.display_name.as_str()),
+        )
+    }
+}
+
+/// After the balance Cloud's router says the account can still spend:
+/// `; 350000000 nanos left`.
+const NANOS_LEFT: &str = " nanos left";
+
+/// Before the models the router says that balance covers for this request:
+/// `, enough for anthropic/claude-sonnet-5.5, openai/gpt-6-luna`.
+const ENOUGH_FOR: &str = ", enough for ";
+
+/// What a credit refusal says is left: the nanos the account can still spend
+/// and the models they cover for this request. `None` from a router that does
+/// not say.
+fn credits_left_for(message: &str) -> Option<(u128, Vec<&str>)> {
+    let (before, after) = message.split_once(NANOS_LEFT)?;
+    let digits = before.rsplit_once("; ")?.1;
+    let nanos = digits
+        .bytes()
+        .all(|byte| byte.is_ascii_digit())
+        .then(|| digits.parse().ok())
+        .flatten()?;
+    let models = after
+        .strip_prefix(ENOUGH_FOR)
+        .map(|list| {
+            list.split(';')
+                .next()
+                .unwrap_or_default()
+                .split(", ")
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    Some((nanos, models))
+}
+
+/// Nanos in a dollar, as Cloud counts credits.
+const NANOS_PER_USD: u128 = 1_000_000_000;
+
+/// `nanos` as dollars and cents, never rounded up: `$0.35`. `None` below a
+/// cent, which reads as nothing left.
+fn dollars(nanos: u128) -> Option<String> {
+    let cents = nanos / (NANOS_PER_USD / 100);
+    (cents > 0).then(|| format!("${}.{:02}", cents / 100, cents % 100))
+}
+
+/// `A`, `A and B`, `A, B and C`.
+fn listed(names: &[String]) -> String {
+    match names {
+        [] => String::new(),
+        [only] => only.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
+/// A credit refusal's advice: `lead` (what happened, no full stop), then the
+/// models what is left still covers, offered for this chat, then `next`
+/// (what else helps, a sentence without its capital).
+fn credit_advice(lead: &str, fits: &[String], next: &str) -> String {
+    if fits.is_empty() {
+        let mut next = next.chars();
+        let first = next.next().map(|c| c.to_uppercase().collect::<String>());
+        return format!("{lead}. {}{}", first.unwrap_or_default(), next.as_str());
+    }
+    let (verb, which) = if fits.len() == 1 {
+        ("fits", "it")
+    } else {
+        ("fit", "one")
+    };
+    format!(
+        "{lead}; {} {verb} what's left. Choose {which} for this chat, or {next}",
+        listed(fits)
+    )
 }
 
 /// What Cloud's router adds to a refusal for an account that has never held
@@ -340,11 +443,34 @@ const WITHOUT_PLAN: &str = "the account is not on a plan";
 /// free trial.
 const TRIAL_OPEN: &str = "its free trial is still open";
 
-fn readable_with(error: CoreError, place: &str) -> CoreError {
+fn readable_with(error: CoreError, place: &str, refused: Refused<'_>) -> CoreError {
     let CoreError::Provider(message) = error else {
         return error;
     };
     let advice = if message.contains("[insufficient_credits]") {
+        // What the account can still spend, and the models that covers for
+        // this request, when the router says (since Cloud 2026-12): the
+        // refusal names them, so a person with credits left is not sent to
+        // buy more before trying a model they pay for.
+        let left = credits_left_for(&message);
+        let fits: Vec<String> = left
+            .as_ref()
+            .map(|(_, models)| models.iter().map(|id| refused.name(id)).collect())
+            .unwrap_or_default();
+        // "GPT-6.3 Astra needs more Haarness Cloud credits than the $0.35
+        // left for this request", when something is left.
+        let short = left
+            .as_ref()
+            .and_then(|(nanos, _)| dollars(*nanos))
+            .map(|usd| match refused.model {
+                Some(model) => format!(
+                    "{} needs more Haarness Cloud credits than the {usd} left for this request",
+                    refused.name(model)
+                ),
+                None => {
+                    format!("This request needs more Haarness Cloud credits than the {usd} left")
+                }
+            });
         if message.contains(NEW_ACCOUNT) {
             // Nothing ran out: a new account starts with nothing, and
             // neither "included credits" nor "overage" means anything yet.
@@ -356,32 +482,38 @@ fn readable_with(error: CoreError, place: &str) -> CoreError {
             // Overage means nothing without a plan: whatever credits the
             // account holds already paid, so only more of them, the trial or
             // a plan help.
-            let what = if credits_left(&message) {
-                "Your Haarness Cloud credits can't cover this request."
+            let lead = short.unwrap_or_else(|| {
+                if credits_left(&message) {
+                    "Your Haarness Cloud credits can't cover this request".to_owned()
+                } else {
+                    "Your Haarness Cloud credits have run out".to_owned()
+                }
+            });
+            let next = if message.contains(TRIAL_OPEN) {
+                format!("start the free trial, add credits or choose a plan under Billing{place}.")
             } else {
-                "Your Haarness Cloud credits have run out."
+                format!("add credits or choose a plan under Billing{place}.")
             };
-            if message.contains(TRIAL_OPEN) {
-                format!(
-                    "{what} Start the free trial, add credits or choose a plan under \
-                     Billing{place}."
-                )
-            } else {
-                format!("{what} Add credits or choose a plan under Billing{place}.")
-            }
+            credit_advice(&lead, &fits, &next)
         } else if message.contains("overage opt-in false") {
             // On a plan, purchased credits only pay once overage is on, and
             // buying more does not turn it on. With overage off the router
-            // names the purchased balance as what is available.
+            // names the purchased balance as what is available, and what is
+            // left is the plan's own.
+            let lead = "Your included Haarness Cloud credits can't cover this request";
             if credits_left(&message) {
-                format!(
-                    "Your included Haarness Cloud credits can't cover this request. Turn on \
-                     overage under Billing{place} so your purchased credits pay."
+                credit_advice(
+                    lead,
+                    &fits,
+                    &format!("turn on overage under Billing{place} so your purchased credits pay."),
                 )
             } else {
-                format!(
-                    "Your included Haarness Cloud credits can't cover this request. Add credits \
-                     and turn on overage under Billing{place}, or choose a plan."
+                credit_advice(
+                    lead,
+                    &fits,
+                    &format!(
+                        "add credits and turn on overage under Billing{place}, or choose a plan."
+                    ),
                 )
             }
         } else if message.contains("frozen") {
@@ -390,9 +522,13 @@ fn readable_with(error: CoreError, place: &str) -> CoreError {
                  details."
             )
         } else {
-            format!(
-                "Your Haarness Cloud credits can't cover this request. Add credits or choose a \
-                 plan under Billing{place}."
+            let lead = short.unwrap_or_else(|| {
+                "Your Haarness Cloud credits can't cover this request".to_owned()
+            });
+            credit_advice(
+                &lead,
+                &fits,
+                &format!("add credits or choose a plan under Billing{place}."),
             )
         }
     } else if message.contains("[provider_out_of_credit]") && !message.starts_with("HTTP 402") {
@@ -623,6 +759,7 @@ impl ModelProvider for HaarnessCloudProvider {
             .catalog()
             .map_or_else(Vec::new, |(_, catalog)| catalog.get(&[]));
         let place = billing_place(&self.client);
+        let model = request.model.clone();
         // Cloud admitting or refusing the request says whether the account
         // can pay, sooner than the next billing summary would.
         let identity = self.identity();
@@ -632,7 +769,16 @@ impl ModelProvider for HaarnessCloudProvider {
             .stream(request.clone(), cancel.clone())
             .await;
         Self::note(&paying, identity, started.as_ref().map(|_| ()));
-        let mut stream = started.map_err(|failure| readable(failure, &place))?;
+        let mut stream = started.map_err(|failure| {
+            readable(
+                failure,
+                &place,
+                Refused {
+                    model: Some(&model),
+                    models: &models,
+                },
+            )
+        })?;
         let client = self.client.clone();
         let grant = Arc::clone(&self.grant);
         let listed_audio = Arc::clone(&self.listed_audio);
@@ -647,6 +793,10 @@ impl ModelProvider for HaarnessCloudProvider {
         // until the cached copy ages out. Fetch a new grant and ask once more.
         let mut retry = Some(request);
         Ok(Box::pin(async_stream::try_stream! {
+            let word = |failure| {
+                let refused = Refused { model: Some(&model), models: &models };
+                readable(failure, &place, refused)
+            };
             while let Some(event) = futures::StreamExt::next(&mut stream).await {
                 match event {
                     Err(failure) if retry.is_some() && unauthorized(&failure) => {
@@ -668,7 +818,7 @@ impl ModelProvider for HaarnessCloudProvider {
                             .stream(request, cancel.clone())
                             .await;
                         Self::note(&paying, identity, started.as_ref().map(|_| ()));
-                        stream = started.map_err(|failure| readable(failure, &place))?;
+                        stream = started.map_err(word)?;
                     }
                     Err(failure) if busy(&failure) => {
                         retry = None;
@@ -679,14 +829,14 @@ impl ModelProvider for HaarnessCloudProvider {
                             () = cancel.cancelled() => {}
                             () = tokio::time::sleep(busy_jitter()) => {}
                         }
-                        Err::<(), _>(readable(failure, &place))?;
+                        Err::<(), _>(word(failure))?;
                     }
                     event => {
                         retry = None;
                         if let Err(failure) = &event {
                             Self::note(&paying, identity, Err(failure));
                         }
-                        yield event.map_err(|failure| readable(failure, &place))?;
+                        yield event.map_err(word)?;
                     }
                 }
             }
@@ -712,7 +862,7 @@ mod tests {
 
     /// [`super::readable`] as a signed-in client words a refusal.
     fn readable(error: CoreError) -> CoreError {
-        super::readable(error, PLACE)
+        super::readable(error, PLACE, Refused::default())
     }
 
     #[derive(Clone)]
@@ -1206,6 +1356,130 @@ mod tests {
             message.contains("Add credits and turn on overage"),
             "{message}"
         );
+    }
+
+    /// A refusal with credits left says how much, and names the models that
+    /// still cover this request, offered for this chat before buying more.
+    /// Accounts were refused with $0.35 and $0.26 left and read only "can't
+    /// cover this request".
+    #[test]
+    fn a_refusal_with_credits_left_says_how_much_and_what_they_cover() {
+        let listed = |id: &str, name: &str| haarness_protocol::ModelInfo {
+            id: id.into(),
+            display_name: name.into(),
+            reasoning: false,
+            reasoning_efforts: Vec::new(),
+            images: false,
+            video: false,
+            tools: true,
+            context_window: None,
+            max_output_tokens: None,
+            pricing: None,
+        };
+        let models = [
+            listed("openai/gpt-6.3-astra", "GPT-6.3 Astra"),
+            listed("anthropic/claude-sonnet-5.5", "Claude Sonnet 5.5"),
+            listed("openai/gpt-6-luna", "GPT-6 Luna"),
+        ];
+        let refused = Refused {
+            model: Some("openai/gpt-6.3-astra"),
+            models: &models,
+        };
+        let raw = |tail: &str| {
+            CoreError::Provider(format!(
+                "HTTP 402 Payment Required: [insufficient_credits] insufficient credits: unit \
+                 Nanos requested 412000000, {tail}"
+            ))
+        };
+        let word = |tail: &str| {
+            let CoreError::Provider(message) = super::readable(raw(tail), PLACE, refused) else {
+                panic!("still a provider error");
+            };
+            message
+        };
+        assert_eq!(
+            word(
+                "available 350000000; the account is not on a plan; its free trial is still \
+                 open; 350000000 nanos left, enough for anthropic/claude-sonnet-5.5"
+            ),
+            "GPT-6.3 Astra needs more Haarness Cloud credits than the $0.35 left for this \
+             request; Claude Sonnet 5.5 fits what's left. Choose it for this chat, or start the \
+             free trial, add credits or choose a plan under Billing at \
+             https://haarness.ai/app/billing."
+        );
+        assert_eq!(
+            word(
+                "available 260000000; the account is not on a plan; 260000000 nanos left, \
+                 enough for anthropic/claude-sonnet-5.5, openai/gpt-6-luna, \
+                 anthropic/claude-haiku-5.5"
+            ),
+            "GPT-6.3 Astra needs more Haarness Cloud credits than the $0.26 left for this \
+             request; Claude Sonnet 5.5, GPT-6 Luna and Claude Haiku 5.5 fit what's left. \
+             Choose one for this chat, or add credits or choose a plan under Billing at \
+             https://haarness.ai/app/billing."
+        );
+        // Left, but too little for any model: what is left, then what helps.
+        assert_eq!(
+            word("available 20000000; the account is not on a plan; 20000000 nanos left"),
+            "GPT-6.3 Astra needs more Haarness Cloud credits than the $0.02 left for this \
+             request. Add credits or choose a plan under Billing at \
+             https://haarness.ai/app/billing."
+        );
+        // Under a cent is nothing worth naming.
+        assert_eq!(
+            word("available 5900000; the account is not on a plan; 5900000 nanos left"),
+            "Your Haarness Cloud credits can't cover this request. Add credits or choose a plan \
+             under Billing at https://haarness.ai/app/billing."
+        );
+        // On a plan with overage off, what is left is the plan's: the
+        // models it covers, then overage for the purchased credits.
+        assert_eq!(
+            word(
+                "available 5000000000, overage opt-in false; 40000000 nanos left, enough for \
+                 openai/gpt-6-luna"
+            ),
+            "Your included Haarness Cloud credits can't cover this request; GPT-6 Luna fits \
+             what's left. Choose it for this chat, or turn on overage under Billing at \
+             https://haarness.ai/app/billing so your purchased credits pay."
+        );
+        // On a plan with overage on, everything left pays.
+        assert_eq!(
+            word(
+                "available 30000000, overage opt-in true; 30000000 nanos left, enough for \
+                 openai/gpt-6-luna"
+            ),
+            "GPT-6.3 Astra needs more Haarness Cloud credits than the $0.03 left for this \
+             request; GPT-6 Luna fits what's left. Choose it for this chat, or add credits or \
+             choose a plan under Billing at https://haarness.ai/app/billing."
+        );
+        // A workspace's router chat, and a model the list does not name.
+        let CoreError::Provider(message) = readable_router_for(
+            raw(
+                "available 350000000; the account is not on a plan; 350000000 nanos left, \
+                 enough for anthropic/claude-sonnet-6",
+            ),
+            Refused {
+                model: Some("openai/gpt-6.3-astra"),
+                models: &[],
+            },
+        ) else {
+            panic!("still a provider error");
+        };
+        assert_eq!(
+            message,
+            "GPT-6.3 Astra needs more Haarness Cloud credits than the $0.35 left for this \
+             request; Claude Sonnet 6 fits what's left. Choose it for this chat, or add credits \
+             or choose a plan under Billing in Haarness Cloud."
+        );
+        // Every form still reads as Cloud's billing advice, not a provider's
+        // failure, and never as accounting.
+        for message in [
+            word("available 350000000; the account is not on a plan; 350000000 nanos left"),
+            message,
+        ] {
+            assert!(message.contains("Haarness Cloud credits"), "{message}");
+            assert!(!message.contains("nanos"), "{message}");
+        }
     }
 
     /// Billing's place is its page on the web: Desktop links it and `haarness

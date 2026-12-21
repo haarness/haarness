@@ -120,6 +120,67 @@ test("Haarness account signs in through a browser, discovers Cloud models, and s
       await expect(dialog).toHaveCount(0);
     };
     await outside();
+    if (process.env.HAARNESS_ACCOUNT_E2E_CREDITS === "1") {
+      // A new account's chat starts on the model Cloud recommends, not on
+      // the first of the list (an $8 / $40 model spent the $1 of starter
+      // credits in one task). With little left, a request the balance can't
+      // pay names what is left and a model it covers, which then answers.
+      const recommended = process.env.HAARNESS_ACCOUNT_E2E_RECOMMENDED ?? "anthropic/claude-sonnet-5.5";
+      expect(cloud.models[0].id).toBe(recommended);
+      // Signed in with nothing else connected (no test provider), as a new
+      // person is.
+      const alone: Record<string, string> = { ...env, HAARNESS_DESKTOP_DATA: join(root, "desktop-credits"), HAARNESS_DATA_DIR: join(root, "data-credits") };
+      delete alone.HAARNESS_TEST_PROVIDER;
+      const credits = await electron.launch({ args: ["."], env: alone });
+      try {
+        const window = await credits.firstWindow();
+        await credits.evaluate(({ dialog }, directory) => {
+          const original = dialog.showOpenDialog;
+          dialog.showOpenDialog = async () => {
+            dialog.showOpenDialog = original;
+            return { canceled: false, filePaths: [directory] };
+          };
+        }, workspace);
+        await window.getByRole("button", { name: "Open another project", exact: true }).click();
+        await expect(window.locator(".application")).toHaveAttribute("data-project-ready", "true");
+        await expect(window.locator(".composer-model")).toContainText(cloud.models[0].displayName, { timeout: 60000 });
+        await window.screenshot({ path: test.info().outputPath("credits-recommended.png") });
+        // Most of the credits spent (a command against the local stack's database).
+        if (process.env.HAARNESS_ACCOUNT_E2E_DRAIN) execFileSync("sh", ["-c", process.env.HAARNESS_ACCOUNT_E2E_DRAIN], { stdio: "inherit" });
+        const model = window.getByRole("combobox", { name: "Model", exact: true });
+        const choose = async (id: string) => {
+          await model.click();
+          const list = window.locator(`[id=${JSON.stringify(await model.getAttribute("aria-controls"))}]`);
+          await list.locator(`[role="option"][data-value=${JSON.stringify(`haarness/${id}`)}]`).click();
+          await window.locator(".select-footer").getByRole("button", { name: "Done", exact: true }).click();
+        };
+        await choose(process.env.HAARNESS_ACCOUNT_E2E_EXPENSIVE ?? "openai/gpt-6.3-astra");
+        await window.getByRole("textbox", { name: "Message", exact: true }).fill("Without tools, reply with exactly CREDITS_REFUSED");
+        await window.getByRole("button", { name: "Send message", exact: true }).click();
+        const refusal = window.locator(".transcript").getByText(/needs more Haarness Cloud credits than the \$\d+\.\d\d left for this request/).first();
+        await expect(refusal).toBeVisible({ timeout: 120000 });
+        await expect(window.getByRole("button", { name: "Stop", exact: true })).toHaveCount(0, { timeout: 120000 });
+        const words = (await refusal.textContent()) ?? "";
+        expect(words).not.toContain("nanos");
+        expect(words).toContain("under Billing at");
+        const named = /; (.+?) fits? what's left/.exec(words)?.[1]?.split(/, | and /)[0];
+        const fitting = cloud.models.find((m: any) => m.displayName === named);
+        expect(fitting, words).toBeTruthy();
+        await window.screenshot({ path: test.info().outputPath("credits-refused.png") });
+        await choose(fitting.id);
+        await window.getByRole("textbox", { name: "Message", exact: true }).fill("Without tools, reply with exactly CREDITS_FIT_OK");
+        await window.getByRole("button", { name: "Send message", exact: true }).click();
+        await expect(window.locator(".message.assistant").filter({ hasText: "CREDITS_FIT_OK" })).toBeVisible({ timeout: 120000 });
+        await expect(window.getByRole("button", { name: "Stop", exact: true })).toHaveCount(0, { timeout: 120000 });
+        await window.screenshot({ path: test.info().outputPath("credits-fitting-answer.png") });
+      } finally {
+        await credits.close().catch(() => {});
+        try {
+          execFileSync(env.HAARNESS_BIN!, ["--workspace", workspace, "serve", "--stop"], { env: alone, stdio: "ignore" });
+        } catch {}
+        stopChatHome(env.HAARNESS_BIN!, alone);
+      }
+    }
     if (process.env.HAARNESS_ACCOUNT_E2E_BILLING === "1") {
       const walletBefore = await page.evaluate(() => window.haarness.account({ action: "billing" }));
       await app.evaluate(({ dialog }, directory) => {

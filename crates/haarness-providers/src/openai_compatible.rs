@@ -3048,8 +3048,17 @@ impl ModelProvider for OpenAiCompatibleProvider {
         };
         // A Cloud workspace's own router (the Haarness Cloud provider translates its errors itself).
         if self.server_output_limit && self.id != "haarness" {
-            events = Box::pin(futures::StreamExt::map(events, |event| {
-                event.map_err(crate::haarness_cloud::readable_router)
+            let (refused, listed) = (model.clone(), self.live_models.get(&self.models));
+            events = Box::pin(futures::StreamExt::map(events, move |event| {
+                event.map_err(|error| {
+                    crate::haarness_cloud::readable_router_for(
+                        error,
+                        crate::haarness_cloud::Refused {
+                            model: Some(&refused),
+                            models: &listed,
+                        },
+                    )
+                })
             }));
         }
         if self.id == "ollama" {
