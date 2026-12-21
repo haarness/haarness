@@ -45,7 +45,14 @@ One snapshot per UTC day for the last seven days, computed from the history alre
   | `other` | anything else |
 
   The kinds are `haarness_core::FailureKind`; Haarness Cloud counts a kind it doesn't know yet as `other`.
-- **Tool error messages:** for Haarness's own file, search, web, task, skill, todo and workflow tools, what a call that failed answered, scrubbed and cut to 300 characters, with the tool, provider, model and version, and how many calls answered the same. A command's output (`bash`), a page, a screen, a memory and the words of an MCP server or an extension are never sent: their errors only count, per tool.
+- **Tool error messages:** what a call that failed answered, scrubbed and cut to 300 characters, with the tool, provider, model and version, and how many calls answered the same. They are sent for Haarness's own file, search, web, task, skill, todo and workflow tools, `apply_patch`, `preview`, `bash_output` and `bash_stop`, and the browser's tools, and only Haarness's own words of them:
+  - `apply_patch`: the lines of the file or the patch a refusal quotes (in double quotes, backticks or single quotes) are sent as `<code>`.
+  - `bash_output` and `bash_stop`: the first line only, without the list of the chat's commands (their command lines among them); a command id is sent as `<id>`, and quoted text and the signal a model asked for as `<text>`.
+  - `preview`: its refusals name no path; a file it cannot find is sent as `<path>`.
+  - The browser's tools count as one, `browser`, with the tool's name leading the words. Only Haarness's own sentence is sent, not what follows it after `Details:` (what the page, its scripts or the browser said); of an error a script of Haarness's own threw in the page, the first line, not its stack; a page script's error is not sent. A key the model asked to press is sent as `<key>`.
+  - A hook's refusal of a call, of any tool, is sent as `refused by a hook`, and what hooks add to a call's answer is cut off: a hook's words are your own script's.
+
+  A command's output (`bash`), a page, a screen, a memory and the words of an MCP server or an extension are never sent: their errors only count, per tool.
 - **Per version:** the day's turns by the Haarness version that ran them (completed, failed, stopped), so a version's failures are counted against its own turns.
 - **About the app:** the Haarness version, operating system, CPU architecture, release or development build, and a random installation id stored in `<data>/telemetry/state.json`.
 

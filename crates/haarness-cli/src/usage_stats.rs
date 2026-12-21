@@ -459,18 +459,23 @@ fn reported_tool_errors(rows: &[haarness_insights::ToolError]) -> Vec<Value> {
         if !TOOL_ERROR_WORDS_OF.contains(&row.tool.as_str()) && !browser {
             continue;
         }
-        let output = if browser {
-            match browser_words(&row.output) {
+        let output = match without_hooks(&row.output) {
+            None => std::borrow::Cow::Borrowed(HOOK_REFUSAL),
+            Some(output) if browser => match browser_words(output) {
                 Some(words) => std::borrow::Cow::Owned(words),
                 None => continue,
+            },
+            // A patch's refusal quotes lines of the person's file or patch.
+            Some(output) if row.tool == "apply_patch" => {
+                std::borrow::Cow::Owned(quoted_masked(output, "<code>"))
             }
-        } else if row.tool == "apply_patch" {
-            // A patch's refusal quotes lines of the person's file.
-            QUOTED.replace_all(&row.output, "\"<code>\"")
-        } else if matches!(row.tool.as_str(), "bash_output" | "bash_stop") {
-            std::borrow::Cow::Owned(command_words(&row.output))
-        } else {
-            std::borrow::Cow::Borrowed(row.output.as_str())
+            Some(output) if matches!(row.tool.as_str(), "bash_output" | "bash_stop") => {
+                std::borrow::Cow::Owned(command_words(output))
+            }
+            Some(output) if row.tool == "preview" => {
+                MISSING_FILE.replace_all(output, "File not found: <path>")
+            }
+            Some(output) => std::borrow::Cow::Borrowed(output),
         };
         let reported = reported_model(&row.provider, &row.model);
         let message = scrub::words(
@@ -522,6 +527,65 @@ fn reported_tool_errors(rows: &[haarness_insights::ToolError]) -> Vec<Value> {
 static QUOTED: std::sync::LazyLock<regex::Regex> =
     std::sync::LazyLock::new(|| regex::Regex::new(r#""(?:[^"\\]|\\.)*""#).expect("valid pattern"));
 
+/// Text an error quotes in backticks (`` `the first line` ``).
+static BACKTICKED: std::sync::LazyLock<regex::Regex> =
+    std::sync::LazyLock::new(|| regex::Regex::new(r"`[^`\n]*`").expect("valid pattern"));
+
+/// Text an error quotes in single quotes (`'if verified:'`): of two
+/// characters or more, not starting or ending with a space, and not an
+/// apostrophe (`file's`), so `' '` and `'-'` stay.
+static SINGLE_QUOTED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(r"(^|[^\w'])'[^'\s][^'\n]*[^'\s]'($|[^\w'])").expect("valid pattern")
+});
+
+/// What Haarness's own words quote in backticks: the patch markers.
+const PATCH_MARKERS: &[&str] = &["`*** Begin Patch`", "`*** End Patch`", "`*** End of File`"];
+
+/// `words` with the text they quote (in double quotes, backticks or single
+/// quotes) as `mask`, Haarness's own patch markers aside.
+fn quoted_masked(words: &str, mask: &str) -> String {
+    let words = QUOTED.replace_all(words, format!("\"{mask}\"").as_str());
+    let words = BACKTICKED.replace_all(&words, |found: &regex::Captures| {
+        if PATCH_MARKERS.contains(&&found[0]) {
+            found[0].to_owned()
+        } else {
+            format!("`{mask}`")
+        }
+    });
+    SINGLE_QUOTED
+        .replace_all(&words, |found: &regex::Captures| {
+            format!("{}'{mask}'{}", &found[1], &found[2])
+        })
+        .into_owned()
+}
+
+/// What a preview could not find, which names the person's file.
+static MISSING_FILE: std::sync::LazyLock<regex::Regex> =
+    std::sync::LazyLock::new(|| regex::Regex::new(r"File not found: .*").expect("valid pattern"));
+
+/// A tool error's words in place of a hook's refusal.
+const HOOK_REFUSAL: &str = "refused by a hook";
+
+/// Where Haarness says a hook refused a call, around the hook's own words.
+static HOOK_REFUSED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(
+        r"by a PreToolUse hook|^(?:permission denied: )?A permission hook |blocked by a hook",
+    )
+    .expect("valid pattern")
+});
+
+/// A tool error without what hooks said, which is the person's own
+/// scripts' words: what they added to the answer (`<hook-context>`,
+/// `<hook-feedback>`) is cut off, and `None` when a hook refused the call.
+fn without_hooks(output: &str) -> Option<&str> {
+    let output = ["<hook-context>", "<hook-feedback>"]
+        .iter()
+        .filter_map(|block| output.find(block))
+        .min()
+        .map_or(output, |at| output[..at].trim_end());
+    (!HOOK_REFUSED.is_match(output)).then_some(output)
+}
+
 /// A command's id (`cmd-0a1b2c3d4e`), or what a model gave as one.
 static COMMAND_ID: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
     regex::Regex::new(r"\bcmd-[0-9A-Za-z]+|(?:no command) .*? (?:in this chat)")
@@ -537,7 +601,8 @@ fn command_words(output: &str) -> String {
         .split(" This chat's commands are:")
         .next()
         .unwrap_or_default();
-    let first = QUOTED.replace_all(first, "\"<text>\"");
+    let first = quoted_masked(first, "<text>");
+    let first = SIGNAL.replace_all(&first, "${1}<text>");
     COMMAND_ID
         .replace_all(&first, |found: &regex::Captures| {
             if found[0].starts_with("no command") {
@@ -548,6 +613,11 @@ fn command_words(output: &str) -> String {
         })
         .into_owned()
 }
+
+/// The signal a model asked `bash_stop` to send, which it wrote.
+static SIGNAL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(r"(signal must be INT, TERM or KILL, not ).*").expect("valid pattern")
+});
 
 /// A stack trace's line (`    at render (app.js:3:9)`).
 static STACK_LINE: std::sync::LazyLock<regex::Regex> =
@@ -560,12 +630,18 @@ static PRESSED_KEY: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new
 
 /// What of a browser tool's error is Haarness's own words: the text before
 /// ` Details:`, after which a host puts what a page, its scripts or the
-/// browser said, with a pressed key masked. `None` when what is left still
-/// holds a page's stack trace.
+/// browser said, with a pressed key masked. What is left with a stack trace
+/// is an error a script threw in the page: of one of Haarness's own (an
+/// `Error` its select, check or fill threw), the first line, which says
+/// what was wrong; `None` for a page script's.
 fn browser_words(output: &str) -> Option<String> {
-    let own = output.split(" Details:").next().unwrap_or_default();
+    let mut own = output.split(" Details:").next().unwrap_or_default();
     if STACK_LINE.is_match(own) || own.contains("<anonymous>") {
-        return None;
+        let first = own.lines().next().unwrap_or_default();
+        if !first.starts_with("Error: ") || first.contains("<anonymous>") {
+            return None;
+        }
+        own = first;
     }
     Some(
         PRESSED_KEY
@@ -1321,6 +1397,98 @@ mod tests {
             })
             .collect();
         assert_eq!(reported_tool_errors(&many).len(), MAX_TOOL_ERRORS_PER_DAY);
+    }
+
+    #[test]
+    fn tool_error_words_leave_out_hooks_quoted_text_and_paths() {
+        let row = |tool: &str, output: &str| haarness_insights::ToolError {
+            tool: tool.into(),
+            at: Utc::now(),
+            provider: "openai".into(),
+            model: "gpt-6-luna".into(),
+            version: Some("0.1.28".into()),
+            output: output.into(),
+        };
+        let message = |tool: &str, output: &str| {
+            reported_tool_errors(&[row(tool, output)])
+                .first()
+                .map(|row| row["message"].as_str().unwrap_or_default().to_owned())
+        };
+        // A hook's words are the person's own script's, whatever the tool.
+        for (tool, output) in [
+            (
+                "read",
+                "permission denied: blocked by a PreToolUse hook: secrets live in Acme Payroll",
+            ),
+            (
+                "browser_click",
+                "A permission hook refused this action without asking the user: Acme only. Take a different approach, or ask the user if you need it.",
+            ),
+            (
+                "edit",
+                "A permission hook could not answer (hook.sh: Acme vault locked), so this action was refused without asking the user.",
+            ),
+        ] {
+            let said = message(tool, output).unwrap();
+            assert!(said.ends_with("refused by a hook"), "{tool}: {said}");
+            assert!(!said.contains("Acme"), "{tool}: {said}");
+        }
+        // Text a refusal quotes in backticks or single quotes, and the
+        // signal a model gave, are its own.
+        assert_eq!(
+            message(
+                "apply_patch",
+                "patch must start with `*** Begin Patch`; the first line was `password = hunter2`"
+            )
+            .as_deref(),
+            Some("patch must start with `*** Begin Patch`; the first line was `<code>`")
+        );
+        assert_eq!(
+            message(
+                "apply_patch",
+                "hunk context not found: 'if acme_secret:'; the file's lines differ from the hunk's ' ' and '-' lines"
+            )
+            .as_deref(),
+            Some(
+                "hunk context not found: '<code>'; the file's lines differ from the hunk's ' ' and '-' lines"
+            )
+        );
+        assert_eq!(
+            message(
+                "bash_stop",
+                "signal must be INT, TERM or KILL, not acme hunter2"
+            )
+            .as_deref(),
+            Some("signal must be INT, TERM or KILL, not <text>")
+        );
+        // A script of Haarness's own that the page ran threw: its first line
+        // is Haarness's words, the stack is not.
+        assert_eq!(
+            message(
+                "browser_select",
+                "Error: Target is not an enabled HTML select. Take a fresh snapshot and choose an enabled dropdown ref.\n    at HTMLDivElement.<anonymous> (<anonymous>:1:83)"
+            )
+            .as_deref(),
+            Some(
+                "browser_select: Error: Target is not an enabled HTML select. Take a fresh snapshot and choose an enabled dropdown ref."
+            )
+        );
+        // A page's own script's error is still left out.
+        assert_eq!(
+            message(
+                "browser_evaluate",
+                "Page JavaScript threw an exception. Check the script and frameID; inspect the page before repeating code with side effects. Details: TypeError: acme is undefined\n    at <anonymous>:1:1"
+            )
+            .as_deref(),
+            Some(
+                "browser_evaluate: Page JavaScript threw an exception. Check the script and frameID; inspect the page before repeating code with side effects."
+            )
+        );
+        // A preview's words name no path, even one with spaces.
+        assert_eq!(
+            message("preview", "File not found: Acme Corp/site/index 2.html").as_deref(),
+            Some("File not found: <path>")
+        );
     }
 
     #[test]
