@@ -268,7 +268,7 @@ export function AccountMenu(props: {
           </span>
           <span class="account-connect-text">
             <strong>{t("Use Haarness Cloud")}</strong>
-            <small>{t("Top models with one Haarness account. No API keys to manage.")}</small>
+            <small>{t("Top models with one Haarness account. New accounts come with free credits.")}</small>
           </span>
           <Icon name="chevron" size="sm" />
         </Show>

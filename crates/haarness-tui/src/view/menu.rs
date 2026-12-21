@@ -1322,8 +1322,8 @@ fn billing_preface(
 
 /// The welcome line above the first-run provider picker: why the screen is
 /// there, short enough to leave the list most of an 80x24 terminal.
-const WELCOME: &str =
-    "Haarness needs an AI model. Sign in with a subscription you have, or paste an API key.";
+const WELCOME: &str = "Haarness needs an AI model. New Haarness Cloud accounts come with free \
+     credits. Or use a subscription or API key you have.";
 
 fn preface_rows(app: &App, width: usize, cap: usize) -> Vec<Line> {
     let lines: Vec<String> = match app.overlay {

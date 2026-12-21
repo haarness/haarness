@@ -78,7 +78,7 @@ pub fn guide(provider: &str) -> ConnectGuide {
                     "browser",
                     MethodKind::Oauth,
                     "Sign in to Haarness",
-                    "Cloud models on your Haarness plan · no API key needed",
+                    "Free credits for new accounts · no API key needed",
                 ),
                 method(
                     "device",
