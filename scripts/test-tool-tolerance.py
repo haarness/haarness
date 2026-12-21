@@ -14,8 +14,18 @@ checks each call's result as the chat records it (`is_error` included):
 - patch: an apply_patch hunk whose context recurs goes to the first place
   after the hunk before it, as Codex applies it; a first hunk that names no
   place where its lines recur is refused with the lines it could mean.
+- locators: an `@@` locator that is part of a longer name (`class Foo` in
+  `class FooBar:`) steers no hunk: it names the line it begins as a whole
+  name, and one that is only part of several lines, or a later hunk's
+  misspelt one, is refused with the lines the hunk could mean; nothing is
+  written.
+- indentation: a hunk indented two spaces a level where the file has four
+  is refused when it adds lines (how deep they go is unsure), and the file
+  is left as it was.
 - edit: an edit whose old text has other indentation than the file's is
-  made in the one place it means, the new text indented as the file is.
+  made in the one place it means, the new text indented as the file is; an
+  old whose blank space around it says it is a line of its own is not found
+  at the end of another line.
 - wrapper: a call written inside a tool's arguments (`{"name": ..., "arguments":
   "{...}"}`) runs as the call it holds; one naming another tool is refused.
 """
@@ -156,6 +166,45 @@ try:
     assert refused["is_error"] and "ambiguous (2 matches, at lines 4, 9)" in refused["output"], refused
     ok("apply_patch follows the cursor through repeated context, and says which lines a placeless hunk could mean")
 
+    # locators
+    thread = chat()
+    classes = ("class FooBar:\n    def run(self):\n        return 1\n\n"
+               "class Foo:\n    def run(self):\n        return 1\n")
+    (workspace / "shapes.py").write_text(classes)
+    named = call(thread, "apply_patch", {"input": (
+        "*** Begin Patch\n*** Update File: shapes.py\n"
+        "@@ class Foo\n-        return 1\n+        return 2\n*** End Patch\n")})
+    assert not named["is_error"], named
+    assert (workspace / "shapes.py").read_text() == classes[:classes.rindex("return 1")] + "return 2\n", \
+        (workspace / "shapes.py").read_text()
+    (workspace / "shapes.py").write_text(
+        "# TODO: handle(): see parse\n    return None\ndef handle():\n    return None\n")
+    part = call(thread, "apply_patch", {"input": (
+        "*** Begin Patch\n*** Update File: shapes.py\n"
+        "@@ handle()\n-    return None\n+    return 1\n*** End Patch\n")})
+    assert part["is_error"] and "ambiguous (2 matches, at lines 2, 4)" in part["output"], part
+    assert "is part of lines 1, 3" in part["output"], part
+    (workspace / "runs.py").write_text(
+        "def start():\n    go()\n\ndef stop():\n    go()\n\ndef restart():\n    go()\n")
+    misspelt = call(thread, "apply_patch", {"input": (
+        "*** Begin Patch\n*** Update File: runs.py\n"
+        "@@ def start():\n-    go()\n+    begin()\n"
+        "@@ def restrat():\n-    go()\n+    again()\n*** End Patch\n")})
+    assert misspelt["is_error"] and "is no line of the file" in misspelt["output"], misspelt
+    assert (workspace / "runs.py").read_text().count("go()") == 3, (workspace / "runs.py").read_text()
+    ok("apply_patch locators name whole names, and a locator that names no line steers no hunk")
+
+    # indentation
+    thread = chat()
+    nested = "def f():\n    if x:\n        a()\n        b()\n"
+    (workspace / "nested.py").write_text(nested)
+    uneven = call(thread, "apply_patch", {"input": (
+        "*** Begin Patch\n*** Update File: nested.py\n"
+        "@@\n   if x:\n     a()\n-    b()\n+    c()\n*** End Patch\n")})
+    assert uneven["is_error"] and "with other indentation" in uneven["output"], uneven
+    assert (workspace / "nested.py").read_text() == nested, (workspace / "nested.py").read_text()
+    ok("apply_patch refuses to add lines where the hunk's indentation differs unevenly from the file's")
+
     # edit
     thread = chat()
     (workspace / "server.py").write_text("class Server:\n    def run(self):\n        self.listen()\n        self.serve()\n")
@@ -165,6 +214,10 @@ try:
     assert (workspace / "server.py").read_text() == (
         "class Server:\n    def run(self):\n        self.bind()\n        self.listen()\n        self.serve()\n"), \
         (workspace / "server.py").read_text()
+    (workspace / "calls.py").write_text("x = foo()\n")
+    inline = call(thread, "edit", {"path": "calls.py", "old": "\n    foo()\n", "new": "\n    bar()\n"})
+    assert inline["is_error"], inline
+    assert (workspace / "calls.py").read_text() == "x = foo()\n", (workspace / "calls.py").read_text()
     ok("an edit written with other indentation is made in the one place it means, indented as the file is")
 
     # wrapper
