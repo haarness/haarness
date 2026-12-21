@@ -64,6 +64,10 @@ const END_OF_FILE: &str = "*** End of File";
 
 /// What a hunk whose lines are not in the file says to do.
 const RETRY: &str = "the file's lines differ from the hunk's ' ' and '-' lines. Read the file again and copy those lines exactly as they are now, indentation included";
+/// [`RETRY`] in two parts, with a hint between them.
+const RETRY_DIFFER: &str = "the file's lines differ from the hunk's ' ' and '-' lines";
+const RETRY_READ: &str =
+    "Read the file again and copy those lines exactly as they are now, indentation included";
 
 pub fn parse_patch(input: &str) -> Result<Vec<FileOp>, String> {
     let mut lines = input.trim_start().lines().peekable();
@@ -204,15 +208,254 @@ struct Line {
     ending: &'static str,
 }
 
+/// Whether `line` is the line an `@@` locator names: equal to it once
+/// trimmed, or once typographic punctuation reads as ASCII.
+fn names(line: &str, header: &str) -> bool {
+    line.trim() == header || plain_punctuation(line) == plain_punctuation(header)
+}
+
 /// The first line from `from` that an `@@` locator names: one that is the
-/// locator once trimmed, else one that contains it.
+/// locator once trimmed (or with its punctuation as ASCII), else one that
+/// contains it.
 fn locate(lines: &[Line], from: usize, header: &str) -> Option<usize> {
     let lines = lines.get(from..)?;
     lines
         .iter()
-        .position(|line| line.text.trim() == header)
+        .position(|line| names(&line.text, header))
         .or_else(|| lines.iter().position(|line| line.text.contains(header)))
+        .or_else(|| {
+            let header = plain_punctuation(header);
+            lines
+                .iter()
+                .position(|line| plain_punctuation(&line.text).contains(&header))
+        })
         .map(|offset| from + offset)
+}
+
+/// The ASCII character typographic punctuation and unusual spaces stand
+/// for: curly quotes, dashes and the minus sign, no-break and other wide
+/// spaces. Models write the ASCII spelling of what a file has typographic.
+#[must_use]
+pub fn ascii_punctuation(character: char) -> char {
+    match character {
+        '\u{2010}' | '\u{2011}' | '\u{2012}' | '\u{2013}' | '\u{2014}' | '\u{2015}'
+        | '\u{2212}' => '-',
+        '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}' => '\'',
+        '\u{201C}' | '\u{201D}' | '\u{201E}' | '\u{201F}' => '"',
+        '\u{00A0}' | '\u{2002}' | '\u{2003}' | '\u{2004}' | '\u{2005}' | '\u{2006}'
+        | '\u{2007}' | '\u{2008}' | '\u{2009}' | '\u{200A}' | '\u{202F}' | '\u{205F}'
+        | '\u{3000}' => ' ',
+        other => other,
+    }
+}
+
+/// `text` trimmed, with [`ascii_punctuation`] in place of each character.
+fn plain_punctuation(text: &str) -> String {
+    text.trim().chars().map(ascii_punctuation).collect()
+}
+
+/// How closely a hunk's ' ' and '-' lines must equal the file's: as
+/// written, then without the spaces that end lines, then without spaces at
+/// either end, then with typographic punctuation read as ASCII. A hunk is
+/// placed by the closest of these that finds it anywhere, as the patches
+/// GPT models write expect.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Closeness {
+    Exact,
+    TrailingSpace,
+    Spaces,
+    Punctuation,
+}
+
+impl Closeness {
+    const ALL: [Self; 4] = [
+        Self::Exact,
+        Self::TrailingSpace,
+        Self::Spaces,
+        Self::Punctuation,
+    ];
+
+    fn same(self, file: &str, hunk: &str) -> bool {
+        match self {
+            Self::Exact => file == hunk,
+            Self::TrailingSpace => file.trim_end() == hunk.trim_end(),
+            Self::Spaces => file.trim() == hunk.trim(),
+            Self::Punctuation => plain_punctuation(file) == plain_punctuation(hunk),
+        }
+    }
+}
+
+/// Where the lines `old` meet `lines` from `first` to `last`, at the
+/// closest [`Closeness`] that finds them anywhere there.
+fn find_old(
+    lines: &[Line],
+    old: &[&str],
+    first: usize,
+    last: usize,
+) -> Option<(Closeness, Vec<usize>)> {
+    if old.len() > lines.len() || first > last {
+        return None;
+    }
+    Closeness::ALL.into_iter().find_map(|closeness| {
+        let starts = (first..=last)
+            .filter(|&start| {
+                old.iter().enumerate().all(|(offset, expected)| {
+                    lines
+                        .get(start + offset)
+                        .is_some_and(|actual| closeness.same(&actual.text, expected))
+                })
+            })
+            .collect::<Vec<usize>>();
+        (!starts.is_empty()).then_some((closeness, starts))
+    })
+}
+
+/// The leading spaces and tabs of `text`.
+fn indentation(text: &str) -> &str {
+    &text[..text.len() - text.trim_start_matches([' ', '\t']).len()]
+}
+
+/// How a hunk written with other indentation than the file's is shifted
+/// onto it: `(hunk's, file's)` when every non-blank line pair differs by
+/// the same leading part (the hunk's lines all lack, or all have, the same
+/// spaces the file's have), `None` when they agree or differ unevenly.
+fn indentation_shift<'a>(
+    pairs: impl Iterator<Item = (&'a str, &'a str)>,
+) -> Option<(String, String)> {
+    let mut shift: Option<(&str, &str)> = None;
+    for (file, hunk) in pairs {
+        if file.trim().is_empty() || hunk.trim().is_empty() {
+            continue;
+        }
+        let (file, hunk) = (indentation(file), indentation(hunk));
+        let shared = file
+            .chars()
+            .rev()
+            .zip(hunk.chars().rev())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let pair = (&hunk[..hunk.len() - shared], &file[..file.len() - shared]);
+        match shift {
+            None => shift = Some(pair),
+            Some(seen) if seen == pair => {}
+            Some(_) => return None,
+        }
+    }
+    shift
+        .filter(|(hunk, file)| hunk != file)
+        .map(|(hunk, file)| (hunk.to_owned(), file.to_owned()))
+}
+
+/// Where a hunk goes in a file, or why it goes nowhere.
+enum Placement {
+    At {
+        start: usize,
+        closeness: Closeness,
+    },
+    Missing,
+    /// Its lines are at each of these lines, and nothing before it says
+    /// which one it means.
+    Ambiguous(Vec<usize>),
+}
+
+/// The lines a hunk's ' ' and '-' lines say the file has.
+fn old_lines(body: &[HunkLine]) -> Vec<&str> {
+    body.iter()
+        .filter_map(|line| match line {
+            HunkLine::Context(text) | HunkLine::Remove(text) => Some(text.as_str()),
+            HunkLine::Add(_) => None,
+        })
+        .collect()
+}
+
+/// Where the hunk lines `body` go, looked for from `cursor`: from the line
+/// its `header` locator names, then from the first line that contains the
+/// locator, else from the cursor. An end-of-file hunk is tried only where
+/// its lines end the file.
+///
+/// Its lines may be at several places. As GPT models are trained to write
+/// patches, the first place from where the search starts is the one meant
+/// when something says where the hunk is: its locator, or an earlier hunk
+/// or locator of the same file (`anchored`), after which the hunks follow
+/// the order of the file. A hunk with neither (the first of its file, with
+/// a bare `@@` or a locator the file does not have) names no place, and
+/// several are refused rather than guessed.
+fn place(
+    lines: &[Line],
+    body: &[HunkLine],
+    header: Option<&str>,
+    cursor: usize,
+    anchored: bool,
+    end_of_file: bool,
+) -> Placement {
+    let old = old_lines(body);
+    let mut froms = Vec::new();
+    if let Some(header) = header {
+        froms.extend(locate(lines, cursor, header));
+        let within = (cursor..lines.len()).find(|&index| lines[index].text.contains(header));
+        froms.extend(within.filter(|index| !froms.contains(index)));
+    }
+    let located = !froms.is_empty();
+    if froms.is_empty() {
+        froms.push(cursor);
+    }
+    let last = lines.len().saturating_sub(old.len());
+    for from in froms {
+        let first = if end_of_file { last.max(from) } else { from };
+        let Some((closeness, starts)) = find_old(lines, &old, first, last) else {
+            continue;
+        };
+        return match starts.as_slice() {
+            [start] => Placement::At {
+                start: *start,
+                closeness,
+            },
+            [start, ..] if located || anchored => Placement::At {
+                start: *start,
+                closeness,
+            },
+            _ => Placement::Ambiguous(starts),
+        };
+    }
+    Placement::Missing
+}
+
+/// The 1-based line numbers of `starts`, for words.
+fn line_numbers(starts: &[usize]) -> String {
+    let shown = starts
+        .iter()
+        .take(5)
+        .map(|start| (start + 1).to_string())
+        .collect::<Vec<_>>();
+    let more = if starts.len() > shown.len() {
+        ", …"
+    } else {
+        ""
+    };
+    format!("{}{more}", shown.join(", "))
+}
+
+/// Where a hunk's ' ' and '-' lines come nearest to the file when they are
+/// not in it: the place where most of its first lines are (spaces at either
+/// end aside), the line of the hunk that differs there and the file's line.
+fn nearest(lines: &[Line], old: &[&str], from: usize) -> Option<(usize, usize, Option<String>)> {
+    let (start, matched) = (from..lines.len())
+        .map(|start| {
+            let matched = old
+                .iter()
+                .enumerate()
+                .take_while(|(offset, expected)| {
+                    lines
+                        .get(start + offset)
+                        .is_some_and(|line| Closeness::Spaces.same(&line.text, expected))
+                })
+                .count();
+            (start, matched)
+        })
+        .filter(|(_, matched)| *matched > 0)
+        .max_by_key(|(start, matched)| (*matched, std::cmp::Reverse(*start)))?;
+    let differing = lines.get(start + matched).map(|line| line.text.clone());
+    Some((start, matched, differing))
 }
 
 /// Apply parsed hunks to file content. Pure so it is testable without a
@@ -275,23 +518,25 @@ pub fn apply_hunks(content: &str, hunks: &[Hunk]) -> Result<String, String> {
     }
     // Lines a hunk only adds go at the end, after every other hunk.
     let mut appended = Vec::new();
+    // Hunks apply in the order of the file: each is looked for from where
+    // the one before it ended, or from the line after the locator before it.
+    // Once one of them has said where it is, the cursor says where the next
+    // goes.
     let mut cursor = 0usize;
+    let mut anchored = false;
     for hunk in &hunks {
-        let old: Vec<&str> = hunk
+        let header = hunk.context_header.as_deref().map(str::trim);
+        if hunk
             .lines
             .iter()
-            .filter_map(|line| match line {
-                HunkLine::Context(text) | HunkLine::Remove(text) => Some(text.as_str()),
-                HunkLine::Add(_) => None,
-            })
-            .collect();
-        let header = hunk.context_header.as_deref().map(str::trim);
-        if old.is_empty() {
+            .all(|line| matches!(line, HunkLine::Add(_)))
+        {
             // As in Codex, whatever its locator says. A locator still moves
             // where the next hunk looks, so `@@ class` then `@@ fn` narrows
             // the hunk after them.
             if let Some(found) = header.and_then(|header| locate(&lines, cursor, header)) {
                 cursor = found + 1;
+                anchored = true;
             }
             appended.extend(hunk.lines.iter().filter_map(|line| match line {
                 HunkLine::Add(text) => Some(Line {
@@ -302,101 +547,114 @@ pub fn apply_hunks(content: &str, hunks: &[Hunk]) -> Result<String, String> {
             }));
             continue;
         }
-        // Where the hunk is looked for: from the line its locator names, then
-        // (as before) from the first line that contains the locator, else
-        // from the cursor.
-        let mut froms = Vec::new();
-        // The line that is the locator once trimmed: the hunk is the first
-        // place its lines match after it, as the format has it, also when
-        // they match again further on (a `return result` every function
-        // ends with).
-        let named = header.and_then(|header| {
-            (cursor..lines.len()).find(|&index| lines[index].text.trim() == header)
-        });
-        if let Some(header) = header {
-            let within = (cursor..lines.len()).find(|&index| lines[index].text.contains(header));
-            froms.extend(locate(&lines, cursor, header));
-            froms.extend(within.filter(|index| !froms.contains(index)));
+        let mut body = hunk.lines.as_slice();
+        let mut placement = place(&lines, body, header, cursor, anchored, hunk.end_of_file);
+        // A blank line that ends the hunk (the end of the file as a diff
+        // shows it, or a gap before the next operation) is no line the file
+        // has there: the hunk is looked for again without it.
+        let blank_end = body
+            .iter()
+            .rev()
+            .take_while(|line| matches!(line, HunkLine::Context(text) if text.trim().is_empty()))
+            .count();
+        if matches!(placement, Placement::Missing)
+            && blank_end > 0
+            && body[..body.len() - blank_end]
+                .iter()
+                .any(|line| !matches!(line, HunkLine::Add(_)))
+        {
+            let shorter = &body[..body.len() - blank_end];
+            let retried = place(&lines, shorter, header, cursor, anchored, hunk.end_of_file);
+            if matches!(retried, Placement::At { .. }) {
+                body = shorter;
+                placement = retried;
+            }
         }
-        if froms.is_empty() {
-            froms.push(cursor);
-        }
-        let last = lines.len().saturating_sub(old.len());
-        let (searched_from, matches) = froms
-            .into_iter()
-            .map(|search_from| {
-                // An end-of-file hunk is tried only where its old lines end
-                // the file.
-                let first = if hunk.end_of_file {
-                    last.max(search_from)
-                } else {
-                    search_from
+        let old = old_lines(body);
+        let first_old = old.first().copied().unwrap_or_default();
+        let (start, closeness) = match placement {
+            Placement::At { start, closeness } => (start, closeness),
+            Placement::Missing if hunk.end_of_file => {
+                return Err(format!(
+                    "hunk context not found at the end of the file: {first_old:?}; {RETRY}"
+                ));
+            }
+            Placement::Missing => {
+                let hint = match nearest(&lines, &old, 0) {
+                    Some((start, matched, _)) if matched == old.len() => format!(
+                        " (they are at line {}, above the hunk before it: hunks follow the order of the file)",
+                        start + 1
+                    ),
+                    Some((start, matched, file_line)) => format!(
+                        " (its first {} at line {}, but where the hunk has {:?} the file {})",
+                        if matched == 1 {
+                            "line is".to_owned()
+                        } else {
+                            format!("{matched} lines are")
+                        },
+                        start + 1,
+                        old[matched],
+                        file_line.map_or_else(|| "ends".to_owned(), |line| format!("has {line:?}"))
+                    ),
+                    None => String::new(),
                 };
-                let matches = (first..=last)
-                    .filter(|&start| {
-                        old.iter().enumerate().all(|(offset, expected)| {
-                            lines
-                                .get(start + offset)
-                                .is_some_and(|actual| actual.text.trim_end() == expected.trim_end())
-                        })
-                    })
-                    .collect::<Vec<usize>>();
-                (search_from, matches)
-            })
-            .find(|(_, matches)| !matches.is_empty())
-            .unwrap_or_default();
-        let matches = match matches.as_slice() {
-            [first, _, ..] if named == Some(searched_from) => vec![*first],
-            _ => matches,
+                return Err(format!(
+                    "hunk context not found: {first_old:?}; {RETRY_DIFFER}{hint}. {RETRY_READ}"
+                ));
+            }
+            Placement::Ambiguous(starts) => {
+                return Err(format!(
+                    "hunk context is ambiguous ({} matches, at lines {}): {first_old:?}; nothing before this hunk says which one it means. Start it with an @@ line naming the function or class it is in, or give more unchanged lines around the change",
+                    starts.len(),
+                    line_numbers(&starts)
+                ));
+            }
         };
-        match matches.as_slice() {
-            [] if hunk.end_of_file => {
-                return Err(format!(
-                    "hunk context not found at the end of the file: {:?}; {RETRY}",
-                    old.first().copied().unwrap_or_default()
-                ));
+        // Lines written with other indentation than the file's: what the
+        // hunk adds is shifted onto the file's indentation too, when every
+        // line it matched differs the same way.
+        let shift = matches!(closeness, Closeness::Spaces | Closeness::Punctuation)
+            .then(|| {
+                indentation_shift(
+                    lines[start..start + old.len()]
+                        .iter()
+                        .map(|line| line.text.as_str())
+                        .zip(old.iter().copied()),
+                )
+            })
+            .flatten();
+        let added = |text: &String| match &shift {
+            Some((hunk_indent, file_indent))
+                if !text.trim().is_empty() && text.starts_with(hunk_indent.as_str()) =>
+            {
+                format!("{file_indent}{}", &text[hunk_indent.len()..])
             }
-            [] => {
-                return Err(format!(
-                    "hunk context not found: {:?}; {RETRY}",
-                    old.first().copied().unwrap_or_default()
-                ));
-            }
-            [start] => {
-                // Context lines keep the break of the line they matched.
-                let mut endings = lines[*start..*start + old.len()]
-                    .iter()
-                    .map(|line| line.ending);
-                let replaced: Vec<Line> = hunk
-                    .lines
-                    .iter()
-                    .filter_map(|line| match line {
-                        HunkLine::Context(text) => Some(Line {
-                            text: text.clone(),
-                            ending: endings.next().unwrap_or(newline),
-                        }),
-                        HunkLine::Remove(_) => {
-                            endings.next();
-                            None
-                        }
-                        HunkLine::Add(text) => Some(Line {
-                            text: text.clone(),
-                            ending: newline,
-                        }),
-                    })
-                    .collect();
-                let count = replaced.len();
-                lines.splice(*start..*start + old.len(), replaced);
-                cursor = start + count;
-            }
-            _ => {
-                return Err(format!(
-                    "hunk context is ambiguous ({} matches): {:?}; retry with a unique @@ locator and more unchanged context lines",
-                    matches.len(),
-                    old.first().copied().unwrap_or_default()
-                ));
-            }
-        }
+            _ => text.clone(),
+        };
+        // Context lines are the file's own, as it has them; they keep their
+        // line breaks.
+        let mut matched = lines[start..start + old.len()].iter();
+        let replaced: Vec<Line> = body
+            .iter()
+            .filter_map(|line| match line {
+                HunkLine::Context(_) => matched.next().map(|line| Line {
+                    text: line.text.clone(),
+                    ending: line.ending,
+                }),
+                HunkLine::Remove(_) => {
+                    matched.next();
+                    None
+                }
+                HunkLine::Add(text) => Some(Line {
+                    text: added(text),
+                    ending: newline,
+                }),
+            })
+            .collect();
+        let count = replaced.len();
+        lines.splice(start..start + old.len(), replaced);
+        cursor = start + count;
+        anchored = true;
     }
     lines.extend(appended);
     if !ends_with_newline && let Some(last) = lines.last_mut() {
@@ -725,7 +983,10 @@ five\n\
         // Without a locator the hunk names no place, and is still refused.
         let error =
             patched(file, "@@\n     result = []\n+    x\n     return result\n").unwrap_err();
-        assert!(error.contains("ambiguous (2 matches)"), "{error}");
+        assert!(
+            error.contains("ambiguous (2 matches, at lines 2, 7)"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -754,6 +1015,158 @@ five\n\
             )
             .unwrap(),
             "// call fn run\nx = 2\nfn run\n"
+        );
+    }
+
+    /// Python a GPT model patched: the same lines in two places.
+    const STEPS: &str = "class Runner:\n    def start(self, task_id):\n        self._emit(\"step_started\", task_id, {\n            \"retry_safe\": False,\n        })\n\n    def fail(self, task_id):\n        self._emit(\"step_failed\", task_id, {\n            \"retry_safe\": False,\n        })\n";
+
+    #[test]
+    fn a_hunk_after_another_goes_to_the_next_place_its_lines_are() {
+        // The second hunk's lines are in both methods; it follows the first,
+        // which is in `start`, so it means the next ones, in `fail`.
+        let updated = patched(
+            STEPS,
+            "@@\n     def start(self, task_id):\n-        self._emit(\"step_started\", task_id, {\n+        self._emit(\"started\", task_id, {\n@@\n             \"retry_safe\": False,\n+            \"attempt\": 2,\n         })\n",
+        )
+        .unwrap();
+        assert_eq!(
+            updated,
+            STEPS.replace("\"step_started\"", "\"started\"").replacen(
+                "            \"retry_safe\": False,\n",
+                "            \"retry_safe\": False,\n            \"attempt\": 2,\n",
+                1
+            )
+        );
+        // That is the first place after the first hunk: in `start` itself,
+        // which the second hunk reaches before `fail`.
+        assert!(updated.find("\"attempt\"").unwrap() < updated.find("def fail").unwrap());
+    }
+
+    #[test]
+    fn a_locator_that_only_begins_its_line_still_says_where() {
+        // `@@ def start` is not the whole line, and the hunk's lines are in
+        // both methods after it: they go to the first place after it.
+        let updated = patched(
+            STEPS,
+            "@@ def start\n             \"retry_safe\": False,\n+            \"first\": True,\n         })\n",
+        )
+        .unwrap();
+        assert!(
+            updated.contains(
+                "\"step_started\", task_id, {\n            \"retry_safe\": False,\n            \"first\": True,\n        })\n"
+            ),
+            "{updated}"
+        );
+        assert_eq!(updated.matches("\"first\"").count(), 1);
+    }
+
+    #[test]
+    fn a_first_hunk_that_names_no_place_is_refused_with_the_lines_it_could_mean() {
+        let error = patched(
+            STEPS,
+            "@@\n-            \"retry_safe\": False,\n+            \"retry_safe\": True,\n",
+        )
+        .unwrap_err();
+        assert!(
+            error.starts_with("hunk context is ambiguous (2 matches, at lines 4, 9)"),
+            "{error}"
+        );
+        assert!(
+            error.contains("@@ line naming the function or class"),
+            "{error}"
+        );
+        // A locator the file does not have names no place either.
+        let error = patched(
+            STEPS,
+            "@@ def missing(self):\n-            \"retry_safe\": False,\n+            \"retry_safe\": True,\n",
+        )
+        .unwrap_err();
+        assert!(error.contains("ambiguous (2 matches"), "{error}");
+    }
+
+    #[test]
+    fn lines_written_with_other_indentation_are_found_and_what_is_added_follows_the_file() {
+        // The model dropped the method's indentation from every line.
+        let file = "class A:\n    def run(self):\n        x = 1\n        return x\n";
+        assert_eq!(
+            patched(
+                file,
+                "@@\n def run(self):\n-    x = 1\n+    x = 2\n+    y = x\n     return x\n"
+            )
+            .unwrap(),
+            "class A:\n    def run(self):\n        x = 2\n        y = x\n        return x\n"
+        );
+        // Unevenly different indentation still finds the place; what is
+        // added is written as the hunk has it.
+        assert_eq!(
+            patched("if a:\n    b()\n", "@@\n  if a:\n-b()\n+    c()\n").unwrap(),
+            "if a:\n    c()\n"
+        );
+        // An exact match wins over one that ignores indentation.
+        assert_eq!(
+            patched("x = 1\n    x = 1\n", "@@\n-    x = 1\n+    x = 2\n").unwrap(),
+            "x = 1\n    x = 2\n"
+        );
+    }
+
+    #[test]
+    fn typographic_punctuation_in_the_file_meets_its_ascii_spelling() {
+        let file = "label = \u{201c}AI\u{3000}reply\u{201d}  # \u{2014} draft\nnext = 1\n";
+        assert_eq!(
+            patched(
+                file,
+                "@@\n label = \"AI reply\"  # - draft\n-next = 1\n+next = 2\n"
+            )
+            .unwrap(),
+            "label = \u{201c}AI\u{3000}reply\u{201d}  # \u{2014} draft\nnext = 2\n"
+        );
+        // A locator is found the same way.
+        assert_eq!(
+            patched(
+                "// \u{2018}main\u{2019}\nfn a() {}\n// x\nfn a() {}\n",
+                "@@ // 'main'\n-fn a() {}\n+fn b() {}\n"
+            )
+            .unwrap(),
+            "// \u{2018}main\u{2019}\nfn b() {}\n// x\nfn a() {}\n"
+        );
+    }
+
+    #[test]
+    fn a_blank_line_that_ends_a_hunk_is_not_needed_in_the_file() {
+        // As a diff of the file's end shows it, or a gap before the next
+        // operation.
+        assert_eq!(patched("a\nb\n", "@@\n a\n-b\n+c\n \n").unwrap(), "a\nc\n");
+        assert_eq!(patched("a\nb\n", "@@\n a\n-b\n+c\n\n").unwrap(), "a\nc\n");
+        // One the file has is kept as its own.
+        assert_eq!(
+            patched("a\nb\n\nd\n", "@@\n a\n-b\n+c\n \n").unwrap(),
+            "a\nc\n\nd\n"
+        );
+    }
+
+    #[test]
+    fn context_lines_stay_as_the_file_has_them() {
+        assert_eq!(
+            patched("keep  \nold\n", "@@\n keep\n-old\n+new\n").unwrap(),
+            "keep  \nnew\n"
+        );
+    }
+
+    #[test]
+    fn context_that_is_not_found_says_where_it_comes_nearest() {
+        let error = patched("one\ntwo\nthree\n", "@@\n one\n two\n-four\n+five\n").unwrap_err();
+        assert_eq!(
+            error,
+            "hunk context not found: \"one\"; the file's lines differ from the hunk's ' ' and '-' lines (its first 2 lines are at line 1, but where the hunk has \"four\" the file has \"three\"). Read the file again and copy those lines exactly as they are now, indentation included"
+        );
+        // Hunks out of the file's order.
+        let error = patched("a\nb\nc\n", "@@\n-c\n+C\n@@\n-a\n+A\n").unwrap_err();
+        assert!(
+            error.contains(
+                "they are at line 1, above the hunk before it: hunks follow the order of the file"
+            ),
+            "{error}"
         );
     }
 }
