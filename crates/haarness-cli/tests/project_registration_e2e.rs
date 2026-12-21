@@ -328,6 +328,45 @@ fn non_project_cli_commands_never_register_workspaces_or_start_daemons() {
     );
 }
 
+/// An attach (`attach`, `tui --connect`, `run --attach`) registers no folder,
+/// yet with no token it still finds the one a project's server on this
+/// computer keeps in its record, from the project's folder or any other: the
+/// server's address says which record. The headless `run --attach` stands in
+/// for the three, which share the lookup.
+#[test]
+fn attaching_without_a_token_uses_the_project_servers_record_and_registers_nothing() {
+    let mut fixture = Fixture::new("attach-record");
+    let project = fixture.real_project.clone();
+    let (url, _, _) = fixture.connect(&project, false);
+    let elsewhere = fixture.root.join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    for (folder, text) in [
+        (&project, "from the project"),
+        (&elsewhere, "from elsewhere"),
+    ] {
+        let output = fixture
+            .haarness(folder)
+            .args(["run", "--attach", &url, text])
+            .output()
+            .expect("run --attach");
+        assert!(
+            output.status.success(),
+            "run --attach from {}: stdout={} stderr={}",
+            folder.display(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains(&format!("Echo: {text}")),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+    let canonical_project = dunce::canonicalize(&project).unwrap().display().to_string();
+    assert_eq!(fixture.registry_paths(), [canonical_project]);
+    assert_eq!(fixture.runtime_records().len(), 1);
+}
+
 #[test]
 fn agent_session_in_chat_home_cannot_create_projects_and_chat_subfolders_stay_hidden() {
     let mut fixture = Fixture::new("agent-proj-guard");

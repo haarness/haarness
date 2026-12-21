@@ -261,7 +261,10 @@ server; `tui --connect` remains an alias-shaped compatibility entrypoint, and
 All three accept `--session`/`--thread` and `--continue`; interactive and
 headless attach also support `--fork`, which clones the chosen session before
 new work. An explicit attach validates the server identity, API schema, and
-required history capability before opening. Local PDF/image/audio/video media
+required history capability before opening. Given no token or password, it
+uses the token a project's server on this computer keeps in its private
+record, found by the server's address from any folder; an attach registers no
+folder as a project. Local PDF/image/audio/video media
 selected by an attach client is bounded to 20 MiB and uploaded inline, so the server never attempts
 to read a path that exists only on the client machine.
 

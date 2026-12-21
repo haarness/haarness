@@ -14739,6 +14739,32 @@ fn same_server(left: &str, right: &str) -> bool {
     left.trim_end_matches('/') == right.trim_end_matches('/')
 }
 
+/// The token a private local discovery record keeps for the server at
+/// `server`: the record of `paths`, or the record of any project's server
+/// under the same cache. An attach registers no project (`--workspace` may
+/// be any folder), so the address alone says whose server it is. A record
+/// whose server has ended is passed over: its token opens nothing, and its
+/// port may since belong to another program.
+fn recorded_server_token(paths: &Paths, server: &str) -> Option<String> {
+    let projects = fs::read_dir(paths.cache.join("workspaces"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path().join("runtime.json"));
+    std::iter::once(paths.runtime.clone())
+        .chain(projects)
+        .find_map(|file| {
+            let runtime = rendezvous::read_runtime_file(&file).ok()?;
+            let written = fs::metadata(&file)
+                .and_then(|metadata| metadata.modified())
+                .ok();
+            (same_server(&runtime.url, server)
+                && !runtime.token.trim().is_empty()
+                && runtime.recorded_process(written) != RecordedProcess::Other)
+                .then_some(runtime.token)
+        })
+}
+
 /// Resolve explicit attach credentials without assuming the server workspace
 /// exists on this client. A matching private local rendezvous record is only a
 /// credential convenience; authenticated `/v1/info` is authoritative.
@@ -14750,13 +14776,7 @@ async fn attached_endpoint(
 ) -> Result<(String, haarness_tui::api::ServerAuth)> {
     let token = token
         .filter(|token| !token.trim().is_empty())
-        .or_else(|| {
-            read_runtime(paths)
-                .ok()
-                .filter(|runtime| same_server(&runtime.url, server))
-                .map(|runtime| runtime.token)
-                .filter(|token| !token.trim().is_empty())
-        })
+        .or_else(|| recorded_server_token(paths, server))
         .unwrap_or_default();
     let auth = if let Some(password) = authentication.password.filter(|value| !value.is_empty()) {
         haarness_tui::api::ServerAuth::basic(
@@ -18353,6 +18373,69 @@ request_timeout = 0
             Cli::try_parse_from(["haarness", "serve", "--daemon", "--stop"]).is_err(),
             "start and stop must remain mutually exclusive"
         );
+    }
+
+    /// An attach with no token takes the one a record keeps for the server's
+    /// address, this data folder's own or any project's, and passes over a
+    /// record whose server has ended: its port may be another program's now.
+    #[cfg(unix)]
+    #[test]
+    fn an_attach_takes_the_token_of_the_live_record_with_its_address() {
+        let root =
+            std::env::temp_dir().join(format!("haarness-attach-token-{}", uuid::Uuid::now_v7()));
+        let paths = Paths::new(Some(&root)).unwrap();
+        let mut ended = std::process::Command::new("true").spawn().unwrap();
+        ended.wait().unwrap();
+        let record = |url: &str, token: &str, pid: u32, started: Option<String>| RuntimeDiscovery {
+            url: url.into(),
+            token: token.into(),
+            pid,
+            workspace: None,
+            executable_fingerprint: None,
+            release_build: None,
+            access_fingerprint: None,
+            trace_endpoint: None,
+            system_config_dir: None,
+            started,
+        };
+        let live = haarness_core::process_groups::process_start(std::process::id());
+        assert!(live.is_some(), "this system tells when a process started");
+        // Read first, and left by a server that has ended.
+        write_runtime(
+            &paths,
+            &record(
+                "http://127.0.0.1:4555",
+                "ended",
+                ended.id(),
+                Some("0".into()),
+            ),
+        )
+        .unwrap();
+        for (project, url, token) in [
+            ("a", "http://127.0.0.1:4555", "project-a"),
+            ("b", "http://127.0.0.1:4556", "project-b"),
+        ] {
+            let folder = paths.cache.join("workspaces").join(project);
+            fs::create_dir_all(&folder).unwrap();
+            super::write_private_json(
+                &folder.join("runtime.json"),
+                &record(url, token, std::process::id(), live.clone()),
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            super::recorded_server_token(&paths, "http://127.0.0.1:4555/").as_deref(),
+            Some("project-a")
+        );
+        assert_eq!(
+            super::recorded_server_token(&paths, "http://127.0.0.1:4556").as_deref(),
+            Some("project-b")
+        );
+        assert_eq!(
+            super::recorded_server_token(&paths, "http://127.0.0.1:4557"),
+            None
+        );
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
