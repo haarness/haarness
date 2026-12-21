@@ -339,6 +339,11 @@ const STOPPED_TOOL_WAIT: std::time::Duration =
 /// follows.
 const LAUNCH_FAILED: &str = "turn launch failed: ";
 
+/// How long a new turn waits for a chat's turn that is already stored as
+/// ended to let the chat go (it publishes its end, then runs any failure
+/// hook) before it is refused as busy after all.
+const ENDED_TURN_RELEASE: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// The transcript line for a turn the runtime had to stop.
 fn stopped_turn_message(reason: &str, unread: bool) -> String {
     if unread {
@@ -9143,15 +9148,41 @@ impl AgentRuntime {
         // Two simultaneous requests must not both pass the empty-map check.
         let admission_lock = turn_admission_lock(&self.turn_admissions, thread_id);
         let admission_guard = admission_lock.lock().await;
-        let active = self
+        let release_deadline = tokio::time::Instant::now() + ENDED_TURN_RELEASE;
+        while let Some(active) = self
             .active
             .get(&thread_id)
-            .map(|active| (active.request_id, active.id));
-        if let Some((active_request_id, active_turn_id)) = active {
-            if active_request_id == request.request_id {
-                return self.repository.get_turn(active_turn_id).await;
+            .map(|entry| Arc::clone(entry.value()))
+        {
+            if active.request_id == request.request_id {
+                return self.repository.get_turn(active.id).await;
             }
-            return Err(CoreError::Conflict(crate::CHAT_BUSY.into()));
+            // Made before the turn is read, so a release from here on wakes it.
+            let changed = active.changed.notified();
+            // A turn already stored as ended, which a client may have read
+            // or heard of, is only finishing up (its last events, a failure
+            // hook) before it lets the chat go: a message sent now is the
+            // chat's next turn, not one refused as if the turn still ran.
+            let ended = self.repository.get_turn(active.id).await.is_ok_and(|turn| {
+                matches!(
+                    turn.status,
+                    TurnStatus::Completed | TurnStatus::Failed | TurnStatus::Interrupted
+                )
+            });
+            if !ended {
+                return Err(CoreError::Conflict(crate::CHAT_BUSY.into()));
+            }
+            let holding = self
+                .active
+                .get(&thread_id)
+                .is_some_and(|current| current.id == active.id);
+            if holding
+                && tokio::time::timeout_at(release_deadline, changed)
+                    .await
+                    .is_err()
+            {
+                return Err(CoreError::Conflict(crate::CHAT_BUSY.into()));
+            }
         }
         // A shutdown under way starts nothing: what waited at a turn's gate
         // as it closed, a background result that arrived then, a queued

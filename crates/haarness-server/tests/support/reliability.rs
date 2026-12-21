@@ -736,6 +736,71 @@ async fn reliability_input_arriving_during_failure_hook_starts_a_fresh_turn() {
     std::fs::remove_dir_all(directory).unwrap();
 }
 
+/// A client that reads a turn as ended and sends the chat's next message at
+/// once gets a new turn, though the ended turn is still finishing up (here,
+/// its failure hook): it is not refused as if a turn still ran.
+#[tokio::test]
+async fn reliability_a_new_turn_sent_once_the_last_reads_as_ended_starts() {
+    let (directory, runtime, _, _) = setup(
+        vec![
+            vec![text("first answer"), finish("done")],
+            vec![finish("error")],
+            vec![text("third answer"), finish("done")],
+        ],
+        RuntimeConfig::default(),
+    );
+    let hooks = Arc::new(Hooks {
+        failure_gate: Some((tokio::sync::Notify::new(), tokio::sync::Notify::new())),
+        ..Hooks::default()
+    });
+    let runtime = Arc::new(runtime.with_hooks(hooks.clone()));
+    let thread = echo_thread(&runtime).await;
+    let first = runtime
+        .start_turn(thread.id, turn_request("first"))
+        .await
+        .unwrap();
+    assert_eq!(
+        settled(&runtime, &first).await.status,
+        TurnStatus::Completed
+    );
+
+    let second = runtime
+        .start_turn(thread.id, turn_request("fail second"))
+        .await
+        .unwrap();
+    let (entered, release) = hooks.failure_gate.as_ref().unwrap();
+    tokio::time::timeout(Duration::from_secs(3), entered.notified())
+        .await
+        .unwrap();
+    assert_eq!(
+        runtime.turn(second.id).await.unwrap().status,
+        TurnStatus::Failed,
+        "a client reads the turn as ended while its failure hook runs"
+    );
+    let next = tokio::spawn({
+        let runtime = runtime.clone();
+        async move {
+            runtime
+                .start_turn(thread.id, turn_request("sent once it ended"))
+                .await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(
+        !next.is_finished(),
+        "the new turn waits for the ended one to let the chat go"
+    );
+    release.notify_one();
+    let next = tokio::time::timeout(Duration::from_secs(3), next)
+        .await
+        .unwrap()
+        .unwrap()
+        .expect("a new turn, not a refusal");
+    assert_ne!(next.id, second.id);
+    assert_eq!(settled(&runtime, &next).await.status, TurnStatus::Completed);
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
 #[tokio::test]
 async fn reliability_background_fallback_notice_survives_extension_and_completed_resume() {
     let directory =
