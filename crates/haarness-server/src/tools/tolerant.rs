@@ -109,6 +109,19 @@ fn file_lines(text: &str) -> Vec<FileLine> {
     lines
 }
 
+/// The line break most of the file's lines end with.
+fn file_break(lines: &[FileLine], text: &str) -> &'static str {
+    let crlf = lines
+        .iter()
+        .filter(|line| &text[line.end..line.next] == "\r\n")
+        .count();
+    let lf = lines
+        .iter()
+        .filter(|line| &text[line.end..line.next] == "\n")
+        .count();
+    if crlf > lf { "\r\n" } else { "\n" }
+}
+
 /// `text` without spaces at either end, with typographic punctuation as
 /// ASCII.
 fn plain(text: &str) -> String {
@@ -208,10 +221,12 @@ fn line_blocks(
                 })
                 .or_insert(Some(file));
         }
-        let ending = if text[block[0].end..block[0].next].starts_with("\r\n") {
-            "\r\n"
-        } else {
-            "\n"
+        // The first matched line's break, or the file's, for a last line
+        // without one.
+        let ending = match &text[block[0].end..block[0].next] {
+            "" => file_break(lines, text),
+            "\r\n" => "\r\n",
+            _ => "\n",
         };
         let (body, new_broken) = new
             .strip_suffix('\n')
@@ -255,12 +270,38 @@ fn ends(text: &str, old: &str, new: &str) -> Vec<(Range<usize>, String)> {
     let (core, new_core) = super::text::crlf_edit(text, core, new_core);
     // Where old had space before or after its text, the file has space
     // there too, or its start or end: the text is not the end of a longer
-    // word or line.
+    // word or line. Where that space holds a line break, the text is a line
+    // of its own: only spaces and tabs between it and the line's start or
+    // end.
     let spaced = |character: Option<char>| character.is_none_or(char::is_whitespace);
+    let blank = |between: &str| {
+        between
+            .chars()
+            .all(|character| matches!(character, ' ' | '\t'))
+    };
+    let starts_line = |at: usize| {
+        let line = &text[..at];
+        blank(&line[line.rfind('\n').map_or(0, |index| index + 1)..])
+    };
+    let ends_line = |end: usize| {
+        let rest = &text[end..];
+        let line = &rest[..rest.find('\n').unwrap_or(rest.len())];
+        blank(line.strip_suffix('\r').unwrap_or(line))
+    };
     text.match_indices(core.as_ref())
         .filter(|(at, found)| {
-            (before.is_empty() || spaced(text[..*at].chars().next_back()))
-                && (after.is_empty() || spaced(text[at + found.len()..].chars().next()))
+            let end = at + found.len();
+            let before_fits = if before.contains('\n') {
+                starts_line(*at)
+            } else {
+                before.is_empty() || spaced(text[..*at].chars().next_back())
+            };
+            let after_fits = if after.contains('\n') {
+                ends_line(end)
+            } else {
+                after.is_empty() || spaced(text[end..].chars().next())
+            };
+            before_fits && after_fits
         })
         .map(|(at, found)| (at..at + found.len(), new_core.clone().into_owned()))
         .collect()
@@ -358,6 +399,40 @@ mod tests {
         assert!(find("a\nlast line", "\nlast line\n", "final line").is_none());
         // Nor is old's text the end of a longer word.
         assert!(find("let xcount = 1;\n", "\n count = 1;", "\n count = 2;").is_none());
+    }
+
+    #[test]
+    fn old_with_a_line_break_in_the_space_around_it_is_a_line_of_its_own() {
+        // `old` says its text is a line: not the end of `x = foo()`.
+        assert!(find("x = foo()\n", "\n    foo()\n", "\n    bar()\n").is_none());
+        assert!(find("x = foo()\n", "\n    foo()\n", "\n    \n").is_none());
+        assert!(find("foo() + 1\n", "\nfoo()\n", "\nbar()\n").is_none());
+        // Of two places, only the line of its own is it.
+        assert_eq!(
+            edited("    foo()\nx = foo()\n", "\n  foo()\n", "\n  bar()\n"),
+            Some((Reading::Ends, "    bar()\nx = foo()\n".into()))
+        );
+        assert_eq!(
+            edited("a\r\n  foo()  \r\nb", "\nfoo()\n", "\nbar()\n"),
+            Some((Reading::Ends, "a\r\n  bar()  \r\nb".into()))
+        );
+        // Space without a line break still only needs space there.
+        assert_eq!(
+            edited("call(a, b)\n", " b)", " c)"),
+            Some((Reading::Ends, "call(a, c)\n".into()))
+        );
+    }
+
+    #[test]
+    fn a_last_line_without_a_break_takes_the_files_break() {
+        assert_eq!(
+            edited("a\r\n  x = 1", "x = 1  ", "x = 1\ny = 2"),
+            Some((Reading::Indentation, "a\r\n  x = 1\r\n  y = 2".into()))
+        );
+        assert_eq!(
+            edited("a\n  x = 1", "x = 1  ", "x = 1\ny = 2"),
+            Some((Reading::Indentation, "a\n  x = 1\n  y = 2".into()))
+        );
     }
 
     #[test]
