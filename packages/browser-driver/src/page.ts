@@ -82,7 +82,14 @@ function originResource(url: string, securityOrigin?: string) {
   return destinationOrigin(url) ?? url;
 }
 
-/** Whether a DevTools error says the document it read went away mid-call. */
+const TAB_CLOSED =
+  "Browser tab was closed. Call browser.tabs.list({}) and choose an existing tabID; do not reuse the closed tab's refs.";
+
+/**
+ * Whether a DevTools error says the document it read went away mid-call. A
+ * closed tab says so too ("navigated or closed"): a caller that looks again
+ * checks first that the tab is still open.
+ */
 function documentReplaced(error: unknown) {
   const message = error instanceof Error ? error.message : String(error);
   return /Execution context was destroyed|Cannot find context with specified id|Inspected target navigated or closed/i.test(
@@ -314,10 +321,7 @@ export function createPage<F extends Browser.HostFile = Browser.HostFile>(
         );
       await ready;
       abortError(signal);
-      if (closed)
-        throw new Error(
-          "Browser tab was closed. Call browser.tabs.list({}) and choose an existing tabID; do not reuse the closed tab's refs.",
-        );
+      if (closed) throw new Error(TAB_CLOSED);
       if (dialog && command.action.type !== "dialog")
         throw new Error(
           'A JavaScript dialog is open. Inspect it with browser.dialog({tabID,action:"get"}), then explicitly accept or dismiss it before continuing.',
@@ -687,6 +691,8 @@ export function createPage<F extends Browser.HostFile = Browser.HostFile>(
           );
         await waitFor(
           async () => {
+            // A tab that closed while it was waited on has nothing to show.
+            if (closed) throw new Error(TAB_CLOSED);
             if (action.condition === "load") return !surface.loading();
             const context = action.frameID
               ? contexts.get(action.frameID)
@@ -720,6 +726,7 @@ export function createPage<F extends Browser.HostFile = Browser.HostFile>(
           action.timeoutMs,
         ).catch((error) => {
           if (signal.aborted) throw error;
+          if (closed) throw new Error(TAB_CLOSED);
           throw new Error(
             `browser.wait failed for condition ${JSON.stringify(action.condition)} (timeoutMs: ${action.timeoutMs ?? 10_000}). Inspect browser.snapshot({tabID}) and check text/frameID before retrying; timeoutMs can be increased up to 30000 for a genuinely slow page. Details: ${error instanceof Error ? error.message : String(error)}`,
           );
