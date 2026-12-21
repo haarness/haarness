@@ -569,9 +569,10 @@ fn destination_origin(method: &str, args: &Value) -> Option<String> {
 /// mDNS `.local` names and Docker's host. Desktop's `normalizeURL` reads
 /// typed addresses the same way.
 fn plain_http_host(host: &str) -> bool {
+    // The last label of `app.localhost` and `printer.local`.
+    let top = host.rsplit_once('.').map(|(_, top)| top);
     if matches!(host, "localhost" | "[::1" | "host.docker.internal")
-        || host.ends_with(".localhost")
-        || host.ends_with(".local")
+        || matches!(top, Some("localhost" | "local"))
     {
         return true;
     }
