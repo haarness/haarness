@@ -41,6 +41,8 @@ const TOOL_ERROR_WORDS: usize = 300;
 const TOOL_ERROR_WORDS_OF: &[&str] = &[
     "agent_switch",
     "apply_patch",
+    "bash_output",
+    "bash_stop",
     "batch",
     "edit",
     "glob",
@@ -453,20 +455,41 @@ fn reported_tool_errors(rows: &[haarness_insights::ToolError]) -> Vec<Value> {
     type Key = (String, String, String, String, String);
     let mut grouped: Vec<(Key, u64)> = Vec::new();
     for row in rows {
-        if !TOOL_ERROR_WORDS_OF.contains(&row.tool.as_str()) {
+        let browser = haarness_server::browser::is_tool_name(&row.tool);
+        if !TOOL_ERROR_WORDS_OF.contains(&row.tool.as_str()) && !browser {
             continue;
         }
+        let output = if browser {
+            match browser_words(&row.output) {
+                Some(words) => std::borrow::Cow::Owned(words),
+                None => continue,
+            }
+        } else if row.tool == "apply_patch" {
+            // A patch's refusal quotes lines of the person's file.
+            QUOTED.replace_all(&row.output, "\"<code>\"")
+        } else if matches!(row.tool.as_str(), "bash_output" | "bash_stop") {
+            std::borrow::Cow::Owned(command_words(&row.output))
+        } else {
+            std::borrow::Cow::Borrowed(row.output.as_str())
+        };
         let reported = reported_model(&row.provider, &row.model);
         let message = scrub::words(
-            &row.output,
+            &output,
             &private_names(&row.provider, &row.model, &reported),
             TOOL_ERROR_WORDS,
         );
         if message.is_empty() {
             continue;
         }
+        // The browser's tools count as one, `browser`, as in `tools`; which
+        // of them failed leads the words.
+        let message = if browser {
+            format!("{}: {message}", row.tool)
+        } else {
+            message
+        };
         let key = (
-            row.tool.clone(),
+            reported_tool(&row.tool).to_owned(),
             reported.0,
             reported.1,
             reported_version(row.version.as_deref()),
@@ -493,6 +516,62 @@ fn reported_tool_errors(rows: &[haarness_insights::ToolError]) -> Vec<Value> {
             })
         })
         .collect()
+}
+
+/// A string as an error quotes it (`"if verified:"`, escapes included).
+static QUOTED: std::sync::LazyLock<regex::Regex> =
+    std::sync::LazyLock::new(|| regex::Regex::new(r#""(?:[^"\\]|\\.)*""#).expect("valid pattern"));
+
+/// A command's id (`cmd-0a1b2c3d4e`), or what a model gave as one.
+static COMMAND_ID: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(r"\bcmd-[0-9A-Za-z]+|(?:no command) .*? (?:in this chat)")
+        .expect("valid pattern")
+});
+
+/// What of a `bash_output` or `bash_stop` refusal is Haarness's own words:
+/// its first line, without the chat's commands it lists (their command
+/// lines among them), ids and quoted text masked.
+fn command_words(output: &str) -> String {
+    let first = output.lines().next().unwrap_or_default();
+    let first = first
+        .split(" This chat's commands are:")
+        .next()
+        .unwrap_or_default();
+    let first = QUOTED.replace_all(first, "\"<text>\"");
+    COMMAND_ID
+        .replace_all(&first, |found: &regex::Captures| {
+            if found[0].starts_with("no command") {
+                "no command <id> in this chat".to_owned()
+            } else {
+                "<id>".to_owned()
+            }
+        })
+        .into_owned()
+}
+
+/// A stack trace's line (`    at render (app.js:3:9)`).
+static STACK_LINE: std::sync::LazyLock<regex::Regex> =
+    std::sync::LazyLock::new(|| regex::Regex::new(r"(?m)^\s+at \S").expect("valid pattern"));
+
+/// A key a browser call was asked to press, which the person may have typed.
+static PRESSED_KEY: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(r#"Unknown key( modifier)? "(?:[^"\\]|\\.)*""#).expect("valid pattern")
+});
+
+/// What of a browser tool's error is Haarness's own words: the text before
+/// ` Details:`, after which a host puts what a page, its scripts or the
+/// browser said, with a pressed key masked. `None` when what is left still
+/// holds a page's stack trace.
+fn browser_words(output: &str) -> Option<String> {
+    let own = output.split(" Details:").next().unwrap_or_default();
+    if STACK_LINE.is_match(own) || own.contains("<anonymous>") {
+        return None;
+    }
+    Some(
+        PRESSED_KEY
+            .replace_all(own, "Unknown key$1 \"<key>\"")
+            .into_owned(),
+    )
 }
 
 /// The day's turns by the Haarness version that ran them, the most turns
@@ -1171,7 +1250,37 @@ mod tests {
                 "browser_navigate",
                 "gemini",
                 "gemini-2.5-flash",
-                "page text",
+                "browser_navigate failed. The address could not be resolved. Check the URL. Details: net::ERR_NAME_NOT_RESOLVED at https://intranet.acme.example/q?token=1",
+            ),
+            row(
+                "browser_evaluate",
+                "gemini",
+                "gemini-2.5-flash",
+                "TypeError: x is undefined\n    at render (app.js:3:9)",
+            ),
+            row(
+                "browser_press",
+                "gemini",
+                "gemini-2.5-flash",
+                "Unknown key \"hunter2\". Use a key name such as Enter",
+            ),
+            row(
+                "apply_patch",
+                "openai",
+                "gpt-6-luna",
+                "hunk context not found: \"    if customer.verified:\"; the file differs",
+            ),
+            row(
+                "bash_output",
+                "openai",
+                "gpt-6-luna",
+                "There is no command npm run dev in this chat: use the id a bash result gave. This chat's commands are:\ncmd-0a1b2c3d4e — running `deploy --token x`",
+            ),
+            row(
+                "bash_output",
+                "openai",
+                "gpt-6-luna",
+                "There is no command cmd-9f8e7d6c5b in this chat: use the id a bash result gave. This chat has no commands running or recently ended.",
             ),
             row(
                 "read",
@@ -1187,6 +1296,16 @@ mod tests {
                        "message": "old was not found in <path>; nothing was changed", "errors": 2}),
                 json!({"tool": "task", "provider": "gemini", "model": "gemini-2.5-flash", "version": "0.1.22",
                        "message": "The subagent failed: Gemini is overloaded or unavailable right now", "errors": 1}),
+                json!({"tool": "browser", "provider": "gemini", "model": "gemini-2.5-flash", "version": "0.1.22",
+                       "message": "browser_navigate: browser_navigate failed. The address could not be resolved. Check the URL.", "errors": 1}),
+                json!({"tool": "browser", "provider": "gemini", "model": "gemini-2.5-flash", "version": "0.1.22",
+                       "message": "browser_press: Unknown key \"<key>\". Use a key name such as Enter", "errors": 1}),
+                json!({"tool": "apply_patch", "provider": "openai", "model": "gpt-6-luna", "version": "0.1.22",
+                       "message": "hunk context not found: \"<code>\"; the file differs", "errors": 1}),
+                json!({"tool": "bash_output", "provider": "openai", "model": "gpt-6-luna", "version": "0.1.22",
+                       "message": "There is no command <id> in this chat: use the id a bash result gave.", "errors": 1}),
+                json!({"tool": "bash_output", "provider": "openai", "model": "gpt-6-luna", "version": "0.1.22",
+                       "message": "There is no command <id> in this chat: use the id a bash result gave. This chat has no commands running or recently ended.", "errors": 1}),
                 json!({"tool": "read", "provider": "custom", "model": "custom", "version": "0.1.22",
                        "message": "<name> asked for <path>, which is not there", "errors": 1}),
             ]

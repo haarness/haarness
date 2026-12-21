@@ -447,6 +447,8 @@ pub struct VersionUsage {
 /// The most of a tool's error output read back for usage statistics, which
 /// keep less still.
 const TOOL_ERROR_READ: usize = 2_000;
+/// The result a tool call has when the person stopped its turn while it ran.
+const STOPPED_CALL: &str = "operation cancelled";
 
 /// The last `days` UTC days (today included) of every workspace, oldest first.
 /// Days without turns are left out.
@@ -896,7 +898,12 @@ fn read_source(
                 let tool = turn.tools.entry(name.into()).or_default();
                 tool.tool_results += 1;
                 turn.metrics.tool_results += 1;
-                if data["is_error"].as_bool() == Some(true) {
+                // A call the person stopped, or that never began because
+                // they did, did not fail: its result is an error only so the
+                // model reads that it ended.
+                let stopped = data["output"].as_str() == Some(STOPPED_CALL)
+                    || data["metadata"]["notRun"].as_bool() == Some(true);
+                if data["is_error"].as_bool() == Some(true) && !stopped {
                     tool.tool_errors += 1;
                     turn.metrics.tool_errors += 1;
                     if details {

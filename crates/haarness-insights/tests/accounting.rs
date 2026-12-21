@@ -622,6 +622,77 @@ async fn failed_turns_keep_their_kind_words_version_and_progress() {
 }
 
 /// A history older than recorded versions still counts, under no version.
+/// A call the person stopped (`operation cancelled`), or one that never ran
+/// because they did, is no tool error: only a call that failed is.
+#[tokio::test]
+async fn a_call_the_person_stopped_is_no_tool_error() {
+    let fixture = Fixture::new();
+    let store = fixture.store("w1");
+    let thread = store
+        .create_thread(CreateThreadRequest {
+            provider: Some("openai".into()),
+            model: Some("gpt-6-luna".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let (turn, _, _) = store
+        .start_turn(
+            thread.id,
+            serde_json::from_value(json!({"requestId": RequestId::new(), "text": "go"})).unwrap(),
+        )
+        .await
+        .unwrap();
+    for (call, output, metadata) in [
+        ("a", "operation cancelled", json!(null)),
+        (
+            "b",
+            "This call did not run: the turn was stopped first.",
+            json!({"notRun": true}),
+        ),
+        (
+            "c",
+            "old was not found in a.rs; nothing was changed",
+            json!(null),
+        ),
+    ] {
+        store
+            .append_item(
+                thread.id,
+                Some(turn.id),
+                ItemData::ToolResult {
+                    call_id: call.into(),
+                    name: "edit".into(),
+                    output: output.into(),
+                    is_error: true,
+                    metadata,
+                },
+            )
+            .await
+            .unwrap();
+    }
+    store
+        .set_turn_status(turn.id, TurnStatus::Interrupted, None)
+        .await
+        .unwrap();
+    let days = haarness_insights::daily_usage(&fixture.0, 7, Utc::now()).unwrap();
+    let edit = days[0]
+        .tools
+        .iter()
+        .find(|tool| tool.id == "edit" || tool.name == "edit")
+        .unwrap();
+    assert_eq!(
+        (edit.metrics.tool_results, edit.metrics.tool_errors),
+        (3, 1)
+    );
+    assert_eq!(days[0].tool_errors.len(), 1);
+    assert!(
+        days[0].tool_errors[0]
+            .output
+            .starts_with("old was not found")
+    );
+}
+
 #[tokio::test]
 async fn turns_from_before_versions_were_recorded_count_under_none() {
     let fixture = Fixture::new();

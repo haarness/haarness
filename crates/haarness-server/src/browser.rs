@@ -1869,6 +1869,20 @@ async fn host_tunnel(host: Arc<Host>, action: &str, input: Value) -> CoreResult<
     }
 }
 
+/// Whether `name` is one of the browser's tools.
+#[must_use]
+pub fn is_tool_name(name: &str) -> bool {
+    static NAMES: std::sync::LazyLock<Vec<String>> = std::sync::LazyLock::new(|| {
+        let catalog: Vec<Value> = serde_json::from_str(include_str!("browser-tools.json"))
+            .expect("compiled browser catalog");
+        catalog
+            .iter()
+            .filter_map(|entry| entry["name"].as_str().map(str::to_owned))
+            .collect()
+    });
+    name.starts_with("browser_") && NAMES.iter().any(|known| known == name)
+}
+
 pub fn tools(broker: Arc<BrowserBroker>) -> Vec<Arc<dyn Tool>> {
     let catalog: Vec<Value> =
         serde_json::from_str(include_str!("browser-tools.json")).expect("compiled browser catalog");
