@@ -2322,10 +2322,17 @@ impl ManagementService {
             // model refresh, so nothing goes into the provider key store.
             let account = haarness_account::Client::new(haarness_account::Config::from_env()?)?;
             let login = account.begin_login(method == "device").await?;
+            let usage = (self.paths.data.clone(), self.paths.config_dir().to_path_buf());
             (
                 login.url.clone(),
                 login.code.clone().unwrap_or_default(),
-                Box::pin(async move { Ok(login.finish().await?) }),
+                Box::pin(async move {
+                    login.finish().await?;
+                    // Links this install to the account now, beside the
+                    // model refresh; nothing waits for it.
+                    tokio::spawn(crate::usage_stats::after_sign_in(usage.0, usage.1));
+                    Ok(())
+                }),
             )
         } else {
             let (url, code, future): (String, String, Completion<Credential>) =

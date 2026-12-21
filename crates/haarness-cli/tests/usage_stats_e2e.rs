@@ -25,6 +25,9 @@ use uuid::Uuid;
 #[derive(Clone, Default)]
 struct Cloud {
     reports: Arc<Mutex<Vec<(HeaderMap, Value)>>>,
+    /// Takes a while to answer a report sent with an account.
+    slow_signed_in: Arc<AtomicBool>,
+    answered: Arc<AtomicUsize>,
 }
 
 async fn ingest(
@@ -33,11 +36,16 @@ async fn ingest(
     Json(report): Json<Value>,
 ) -> (StatusCode, Json<Value>) {
     let days = report["days"].as_array().map_or(0, Vec::len);
+    let signed_in = headers.contains_key("authorization");
     cloud
         .reports
         .lock()
         .expect("reports lock")
         .push((headers, report));
+    if signed_in && cloud.slow_signed_in.load(Ordering::SeqCst) {
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+    }
+    cloud.answered.fetch_add(1, Ordering::SeqCst);
     (
         StatusCode::ACCEPTED,
         Json(json!({"accepted": true, "days": days, "linked": false})),
@@ -126,6 +134,24 @@ fn haarness(directory: &Path, workspace: &Path, cloud: SocketAddr) -> Command {
     command
 }
 
+/// Stops the project's server when the test ends, also when an assertion
+/// fails first, so no server outlives a failed run.
+struct ServerStop(Command);
+
+impl ServerStop {
+    fn new(directory: &Path, workspace: &Path, cloud: SocketAddr) -> Self {
+        let mut command = haarness(directory, workspace, cloud);
+        command.args(["serve", "--stop"]);
+        Self(command)
+    }
+}
+
+impl Drop for ServerStop {
+    fn drop(&mut self) {
+        let _ = self.0.as_std_mut().output();
+    }
+}
+
 async fn output(mut command: Command) -> (bool, String) {
     let output = timeout(Duration::from_secs(60), command.output())
         .await
@@ -159,6 +185,7 @@ async fn usage_statistics_are_sent_from_real_history_and_never_when_off() {
         TestDirectory(std::env::temp_dir().join(format!("haarness-usage-e2e-{}", Uuid::now_v7())));
     let workspace = directory.0.join("SENTINEL_PROJECT");
     std::fs::create_dir_all(&workspace).expect("create workspace");
+    let _stop = ServerStop::new(&directory.0, &workspace, address);
     std::fs::write(workspace.join("README.md"), "# readme\n").expect("write readme");
     let prompt = r#"!multi [{"name":"read","arguments":{"path":"README.md"}},{"name":"read","arguments":{"path":"SENTINEL_MISSING.txt"}}]"#;
     let (ok, text) = output({
@@ -289,12 +316,6 @@ async fn usage_statistics_are_sent_from_real_history_and_never_when_off() {
         "only the one report"
     );
 
-    let _ = output({
-        let mut command = haarness(&directory.0, &workspace, address);
-        command.args(["serve", "--stop"]);
-        command
-    })
-    .await;
     server.abort();
 }
 
@@ -323,6 +344,7 @@ async fn a_failed_turn_is_sent_with_its_scrubbed_words_and_an_older_cloud_gets_t
     );
     let workspace = directory.0.join("SENTINEL_PROJECT");
     std::fs::create_dir_all(&workspace).expect("create workspace");
+    let _stop = ServerStop::new(&directory.0, &workspace, address);
     let haarness = || {
         let mut command = haarness(&directory.0, &workspace, address);
         command
@@ -410,19 +432,15 @@ async fn a_failed_turn_is_sent_with_its_scrubbed_words_and_an_older_cloud_gets_t
         assert!(!body.contains(private), "{private} was sent: {body}");
     }
 
-    let _ = output({
-        let mut command = haarness();
-        command.args(["serve", "--stop"]);
-        command
-    })
-    .await;
     server.abort();
 }
 
 /// Signing in to Haarness Cloud links this install to the account at once:
 /// `haarness login` (the terminal's sign-in, and Desktop's) sends the report
 /// with the account's token instead of leaving the install anonymous until the
-/// next scheduled report, hours later.
+/// next scheduled report, hours later. The sign-in says it is complete without
+/// waiting for that report, and signing in again, perhaps as someone else,
+/// links the install again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn signing_in_links_this_install_to_the_account_at_once() {
     let cloud = Cloud::default();
@@ -461,6 +479,7 @@ async fn signing_in_links_this_install_to_the_account_at_once() {
         TestDirectory(std::env::temp_dir().join(format!("haarness-usage-link-{}", Uuid::now_v7())));
     let workspace = directory.0.join("project");
     std::fs::create_dir_all(&workspace).expect("create workspace");
+    let _stop = ServerStop::new(&directory.0, &workspace, address);
     let (ok, text) = output({
         let mut command = haarness(&directory.0, &workspace, address);
         command.args(["run", "--provider", "echo", "--model", "echo-1", "hello"]);
@@ -483,13 +502,33 @@ async fn signing_in_links_this_install_to_the_account_at_once() {
             .is_none()
     );
 
-    let (ok, text) = output({
-        let mut command = haarness(&directory.0, &workspace, address);
-        command.args(["login", "--json", "--no-browser", "--device"]);
-        command
-    })
-    .await;
-    assert!(ok && text.contains(r#""type":"complete""#), "{text}");
+    cloud.slow_signed_in.store(true, Ordering::SeqCst);
+    let mut login = haarness(&directory.0, &workspace, address);
+    login.args(["login", "--json", "--no-browser", "--device"]);
+    let mut login = login.spawn().expect("start haarness login");
+    let mut lines =
+        tokio::io::AsyncBufReadExt::lines(tokio::io::BufReader::new(login.stdout.take().unwrap()));
+    loop {
+        let line = timeout(Duration::from_secs(60), lines.next_line())
+            .await
+            .expect("login answered within a minute")
+            .expect("read login output")
+            .expect("login said it is complete");
+        if line.contains(r#""type":"complete""#) {
+            break;
+        }
+    }
+    assert_eq!(
+        cloud.answered.load(Ordering::SeqCst),
+        1,
+        "complete before Cloud answered the report"
+    );
+    let exit = timeout(Duration::from_secs(60), login.wait())
+        .await
+        .expect("login exited within a minute")
+        .expect("login exit");
+    assert!(exit.success());
+    cloud.slow_signed_in.store(false, Ordering::SeqCst);
     let reports = cloud.reports.lock().unwrap().clone();
     assert_eq!(reports.len(), 2, "signing in sent the report again");
     let (headers, report) = &reports[1];
@@ -512,7 +551,24 @@ async fn signing_in_links_this_install_to_the_account_at_once() {
             .expect("state"),
     )
     .expect("state is JSON");
-    assert_eq!(status["sentSignedIn"], true, "{status}");
+    let sent_as = status["sentAs"].as_str().unwrap_or_default().to_owned();
+    assert_eq!(sent_as.len(), 16, "{status}");
+
+    // Signed in again (as someone else, perhaps): linked again at once.
+    let (ok, text) = output({
+        let mut command = haarness(&directory.0, &workspace, address);
+        command.args(["login", "--json", "--no-browser", "--device"]);
+        command
+    })
+    .await;
+    assert!(ok && text.contains(r#""type":"complete""#), "{text}");
+    assert_eq!(cloud.reports.lock().unwrap().len(), 3, "signing in again sent the report again");
+    let status: Value = serde_json::from_str(
+        &std::fs::read_to_string(directory.0.join("data/data/telemetry/state.json"))
+            .expect("state"),
+    )
+    .expect("state is JSON");
+    assert_ne!(status["sentAs"].as_str(), Some(sent_as.as_str()), "{status}");
 
     // Off means off, signing in or not.
     let (ok, text) = output({
@@ -527,14 +583,8 @@ async fn signing_in_links_this_install_to_the_account_at_once() {
     })
     .await;
     assert!(ok, "{text}");
-    assert_eq!(cloud.reports.lock().unwrap().len(), 2);
+    assert_eq!(cloud.reports.lock().unwrap().len(), 3);
 
-    let _ = output({
-        let mut command = haarness(&directory.0, &workspace, address);
-        command.args(["serve", "--stop"]);
-        command
-    })
-    .await;
     server.abort();
 }
 

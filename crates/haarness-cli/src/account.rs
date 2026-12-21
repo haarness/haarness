@@ -215,10 +215,16 @@ pub async fn login(args: &LoginArgs, usage: (&std::path::Path, &std::path::Path)
         let _ = super::open_browser(&pending.url);
     }
     pending.finish().await?;
-    crate::usage_stats::after_sign_in(usage.0, usage.1).await;
+    // The report that links this install to the account goes out beside the
+    // requests below; the sign-in never waits for it.
+    let linking = tokio::spawn(crate::usage_stats::after_sign_in(
+        usage.0.to_owned(),
+        usage.1.to_owned(),
+    ));
     let status = client.status().await?;
     if args.json {
         println!("{}", json!({"type":"complete","account":status}));
+        std::io::stdout().flush()?;
     } else {
         let who = status
             .pointer("/user/email")
@@ -235,6 +241,9 @@ pub async fn login(args: &LoginArgs, usage: (&std::path::Path, &std::path::Path)
                 .and_then(|state| state.summary);
         println!("{}", signed_in_line(who, summary.as_ref()));
     }
+    // Signed in; what is left of the report's few seconds passes before the
+    // command returns (Desktop goes on at "complete").
+    let _ = linking.await;
     Ok(())
 }
 
