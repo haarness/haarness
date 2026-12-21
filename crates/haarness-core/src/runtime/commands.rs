@@ -314,6 +314,35 @@ impl RunnerTask {
         arguments: &serde_json::Value,
     ) -> crate::CoreResult<crate::ToolOutput> {
         let threads = std::collections::HashSet::from([self.thread.id]);
+        // An empty id names no command: the call lists them.
+        let mut arguments = std::borrow::Cow::Borrowed(arguments);
+        if arguments
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|id| id.trim().is_empty())
+            && let Some(object) = arguments.to_mut().as_object_mut()
+        {
+            object.remove("id");
+        }
+        let arguments = arguments.as_ref();
+        // A command no longer followed here (it ended a while ago, or
+        // Haarness restarted since) is answered from the chat's record.
+        if let Some(id) = arguments.get("id").and_then(serde_json::Value::as_str)
+            && self
+                .shell_commands
+                .get(id)
+                .is_none_or(|entry| !threads.contains(&entry.info().thread_id))
+        {
+            let items = self.repository.list_items(self.thread.id, None).await?;
+            return crate::background_commands::recorded_answer(name, id, &items).ok_or_else(
+                || {
+                    crate::background_commands::unknown_command(
+                        id,
+                        &self.shell_commands.list(Some(&threads)),
+                    )
+                },
+            );
+        }
         if name == "bash_stop" {
             crate::background_commands::bash_stop(
                 &self.shell_commands,

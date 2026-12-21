@@ -3625,13 +3625,13 @@ impl Tool for BuiltinTool {
                 "bash_output",
                 BASH_OUTPUT_DESCRIPTION,
                 json!({
-                    "id":{"type":"string","minLength":1,"description":"The command's id, from its bash result. Omit it to list this chat's commands."},
-                    "wait_seconds":{"type":"integer","minimum":0,"maximum":300,"default":0,"description":"Wait up to this many seconds for what until names before answering; 0 answers at once."},
+                    "id":{"type":"string","description":"The command's id, from its bash result. Omit it to list this chat's commands."},
+                    "wait_seconds":{"type":"integer","minimum":0,"default":0,"description":"Wait up to this many seconds (at most 300; a longer wait waits 300) for what until names before answering; 0 answers at once."},
                     "until":{"type":"string","enum":["exit","quiet","match"],"default":"exit","description":"What a wait waits for: the command ending (exit), no output for quiet_seconds (quiet), or a line matching pattern (match)."},
-                    "pattern":{"type":"string","minLength":1,"description":"For until=match: a regular expression in Rust syntax, matched against each line; begin it with (?i) to ignore case."},
-                    "quiet_seconds":{"type":"integer","minimum":1,"maximum":300,"default":5,"description":"For until=quiet: how many seconds without output count as quiet."},
+                    "pattern":{"type":"string","minLength":1,"description":"For until=match: a regular expression in Rust syntax, matched against each line (text that is no valid expression is looked for as written); begin it with (?i) to ignore case."},
+                    "quiet_seconds":{"type":"integer","minimum":1,"default":5,"description":"For until=quiet: how many seconds without output count as quiet (at most 300)."},
                     "cursor":{"type":"integer","minimum":0,"description":"Read from this cursor, from an earlier result, instead of from your last read."},
-                    "tail_lines":{"type":"integer","minimum":1,"maximum":2000,"description":"Keep only the last this many lines of what is returned."}
+                    "tail_lines":{"type":"integer","minimum":1,"description":"Keep only the last this many lines of what is returned."}
                 }),
                 vec![],
             ),
