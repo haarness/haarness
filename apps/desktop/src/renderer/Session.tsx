@@ -469,6 +469,30 @@ export function Session() {
     // the welcome screen. An open settings editor is left alone.
     if (!state.settings && !state.connect) app.openConnect({ onboarding: true });
   });
+  // A message sent before anything could answer it opened the welcome (send
+  // below). When the welcome closes with a model to answer, the message goes,
+  // if it is still the one in the box of the same chat; closed without one,
+  // it stays unsent where it was. The model can follow the close by a moment
+  // (the catalog refresh, then the automatic choice), so a closed welcome
+  // waits a few seconds for it.
+  const [sendAfterConnect, setSendAfterConnect] = createSignal<{
+    owner: string;
+    text: string;
+    delivery?: T.InputDelivery;
+  }>();
+  createEffect(() => {
+    const pending = sendAfterConnect();
+    if (!pending || state.connect) return;
+    const forget = setTimeout(() => setSendAfterConnect(undefined), 3000);
+    onCleanup(() => clearTimeout(forget));
+    if (state.catalogLoading || !selectedModel()) return;
+    clearTimeout(forget);
+    setSendAfterConnect(undefined);
+    untrack(() => {
+      if (owner() !== pending.owner || draft().trim() !== pending.text) return;
+      void send(pending.delivery);
+    });
+  });
   // A model a local runtime offers is picked without a welcome, so the first
   // chats say once where replies come from and how to add a stronger model.
   const [localHintDismissed, setLocalHintDismissed] = createSignal(true);
@@ -2161,7 +2185,10 @@ export function Session() {
       return send(delivery);
     }
     if (!selectedModel()) {
+      // Nothing can answer yet: the welcome connects a provider, and this
+      // message goes once it has, without a second press.
       app.openConnect({ onboarding: true });
+      setSendAfterConnect({ owner: owner(), text: draft().trim(), delivery });
       return;
     }
     // The local-model hint has been read once a first message goes to it.
