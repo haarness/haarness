@@ -66,6 +66,10 @@ pub struct OpenAiCompatibleProvider {
     /// Haarness Cloud's router, whose address nobody sets: a redirect it
     /// answers with suggests no `base_url`.
     fixed_address: bool,
+    /// This endpoint's Responses API, for models that answer only there
+    /// (see [`Self::stream_responses`]): one for every request, so a
+    /// reasoning level it refused stays known.
+    responses: std::sync::OnceLock<crate::OpenAiProvider>,
 }
 
 /// Whether each listed model takes audio, by the input modalities its
@@ -196,6 +200,7 @@ impl OpenAiCompatibleProvider {
             replay_observed_reasoning: instance.replay_observed_reasoning,
             listed_audio: ListedAudio::default(),
             unsigned_routes: crate::notes::UnsignedRoutes::default(),
+            responses: std::sync::OnceLock::new(),
             fixed_address: false,
         }
     }
@@ -222,7 +227,6 @@ impl OpenAiCompatibleProvider {
         (!self.fixed_address).then_some(crate::sse::Route { tail, endpoint })
     }
 
-    /// A Chat Completions request's route, as [`Self::new`] builds its address.
     /// Whether this endpoint may serve a model on the Responses API only:
     /// a gateway or server a person set up, or a provider that serves
     /// OpenAI's models, but not one whose own API Haarness knows has none.
@@ -251,7 +255,9 @@ impl OpenAiCompatibleProvider {
     }
 
     /// `request` on this endpoint's Responses API, with this endpoint's key
-    /// and headers (a header the request names wins).
+    /// (none when it has none) and headers (a header the request names
+    /// wins). A sign-in the server refuses is renewed once, as on Chat
+    /// Completions.
     async fn stream_responses(
         &self,
         mut request: ProviderRequest,
@@ -266,13 +272,30 @@ impl OpenAiCompatibleProvider {
                     .or_insert_with(|| value.to_owned());
             }
         }
-        let key = self.bearer_token().await?.unwrap_or_default();
-        crate::OpenAiProvider::for_endpoint(self.responses_endpoint(), key)
-            .with_http_client(self.client.clone())
-            .stream(request, cancel)
-            .await
+        let responses = self.responses.get_or_init(|| {
+            crate::OpenAiProvider::for_keyless_endpoint(self.responses_endpoint())
+                .with_http_client(self.client.clone())
+        });
+        let again = self.signed_in_with_oauth().then(|| request.clone());
+        let key = self.bearer_token().await?;
+        match (
+            responses
+                .stream_with_key(key, request, cancel.clone())
+                .await,
+            again,
+        ) {
+            (Err(CoreError::Provider(refusal)), Some(request))
+                if refusal.starts_with("HTTP 401") =>
+            {
+                tracing::info!(provider = %self.id, "renewing a refused sign-in");
+                let key = self.bearer_token_renewed(true).await?;
+                responses.stream_with_key(key, request, cancel).await
+            }
+            (answer, _) => answer,
+        }
     }
 
+    /// A Chat Completions request's route, as [`Self::new`] builds its address.
     fn chat_route(&self) -> Option<crate::sse::Route<'static>> {
         self.route("/chat/completions", |base, tail| {
             format!("{}{tail}", crate::endpoint::chat_completions_base(base))
@@ -738,6 +761,7 @@ impl OpenAiCompatibleProvider {
             replay_observed_reasoning: false,
             listed_audio: ListedAudio::default(),
             unsigned_routes: crate::notes::UnsignedRoutes::default(),
+            responses: std::sync::OnceLock::new(),
             fixed_address: false,
         }
     }
@@ -2070,7 +2094,8 @@ fn known_reasoning_efforts(provider: &str, model: &str) -> Vec<&'static str> {
         // Small refuse "low" and "medium".
         ("mistral", "mistral-large-4-0" | "mistral-large-4") => vec!["low", "medium", "high"],
         // Mistral 5 Flash and Nano refuse "none" and "medium" and name these
-        // three (probed 2026-12-21).
+        // three (probed 2026-12-21). Mistral lists them under these four ids
+        // only, with no dated or `-latest` one.
         (
             "mistral",
             "mistral-5-flash" | "mistral-5-0-flash" | "mistral-5-nano" | "mistral-5-0-nano",
@@ -3048,29 +3073,31 @@ impl ModelProvider for OpenAiCompatibleProvider {
             let text = crate::sse::within(idle, response.text())
                 .await?
                 .unwrap_or_default();
-            // A chat template that takes one tool call per assistant
-            // message (Llama 3's, on a server the person runs or behind a
-            // gateway) refuses every request once the model made two calls
-            // at once: ask again with each call in a message of its own, as
-            // every later request to that model will be.
             // Newer models of OpenAI's, and gateways before them, answer only
             // on the Responses API ("Model … does not support
-            // chat_completions"): the request goes there, as every later one
-            // for the model does.
+            // chat_completions"): the request goes there, and once it is
+            // answered there every later one for the model does. Words that
+            // don't name that API also come for models that answer on
+            // neither (a completion or embedding model is "not a chat
+            // model"): when the Responses API refuses those too, the
+            // server's first words stand.
             if matches!(status.as_u16(), 400 | 404 | 405 | 422)
                 && refuses_chat_completions(&text)
                 && let Some(kept) = kept.take()
             {
-                tracing::info!(provider = %self.id, model = %kept.model, "the model answers on the Responses API; sending the request there");
-                if let Ok(mut learned) = responses_only().lock() {
-                    learned.insert(responses_key.clone());
-                }
+                tracing::info!(provider = %self.id, model = %kept.model, "the model may answer on the Responses API; sending the request there");
                 let named = model_name.to_owned();
+                let names_responses = text.to_ascii_lowercase().contains("responses");
                 return match self.stream_responses(kept, cancel).await {
-                    Err(CoreError::Provider(refusal)) if no_responses_route(&refusal) => {
+                    Ok(stream) => {
                         if let Ok(mut learned) = responses_only().lock() {
-                            learned.remove(&responses_key);
+                            learned.insert(responses_key);
                         }
+                        Ok(stream)
+                    }
+                    Err(CoreError::Provider(refusal))
+                        if names_responses && no_responses_route(&refusal) =>
+                    {
                         trace.refused(status);
                         Err(CoreError::ProviderUnavailable(format!(
                             "{named} answers only on the Responses API, which {} doesn't offer at {}. Choose another model for this chat.",
@@ -3078,9 +3105,24 @@ impl ModelProvider for OpenAiCompatibleProvider {
                             redacted_url(&self.responses_endpoint())
                         )))
                     }
-                    answer => answer,
+                    Err(refusal) if names_responses => Err(refusal),
+                    Err(_) => {
+                        trace.refused(status);
+                        Err(crate::sse::status_error(
+                            status,
+                            &headers_seen,
+                            &answered,
+                            trace.route,
+                            &text,
+                        ))
+                    }
                 };
             }
+            // A chat template that takes one tool call per assistant
+            // message (Llama 3's, on a server the person runs or behind a
+            // gateway) refuses every request once the model made two calls
+            // at once: ask again with each call in a message of its own, as
+            // every later request to that model will be.
             if matches!(status.as_u16(), 400 | 422 | 500)
                 && refuses_parallel_calls(&text)
                 && one_call_per_message(&mut body)
@@ -3116,13 +3158,19 @@ impl ModelProvider for OpenAiCompatibleProvider {
                 }
             // A server Haarness doesn't know may take no PDF as a `file`
             // part, and then refuses every later request of the chat that
-            // carries one. Ask once more with the words that stand in for
-            // each: when that is answered, the refusal was the PDFs', and
-            // every later request to this model sends those words. One in
-            // the person's newest message is refused in words then, as for
-            // a server known to take none.
+            // carries one. When it refuses that kind of part, ask once more
+            // with the words that stand in for each: when that is answered,
+            // the refusal was the PDFs', and every later request to this
+            // model sends those words. One in the person's newest message is
+            // refused in words then, as for a server known to take none. A
+            // provider known to read PDFs, and a Haarness router (which
+            // sends each model's PDFs as that model takes them), are never
+            // asked so; nor is Ollama's own API, which gets PDFs as text.
             } else if matches!(status.as_u16(), 400 | 415 | 422)
                 && !pdfs.sent.is_empty()
+                && takes_inline_pdf(&self.id).is_none()
+                && !self.id.starts_with("router")
+                && ollama_native.is_none()
                 && refuses_file_parts(&text)
             {
                 tracing::info!(provider = %self.id, model = %body["model"], "asking again with PDFs left out");
@@ -3567,13 +3615,84 @@ fn no_inline_pdf() -> &'static std::sync::Mutex<HashSet<String>> {
 }
 
 /// Whether a server's refusal of a request that carried PDFs as `file` parts
-/// may be about them: it names a file or a message's content ("Invalid
-/// content part type: file", Groq's "'messages.0.content.1.type' : value is
-/// not one of the allowed values"), as a refusal of its length or of a
-/// setting does not.
+/// refuses that kind of part, in the words servers answered one with on
+/// 2026-12-21: Gemini's OpenAI-compatible API ("Invalid content part type:
+/// file"), Groq's ("'messages.0.content.1.type' : value is not one of the
+/// allowed values", "value must be a string"), Mistral's ("Input should be a
+/// valid string") and DeepSeek's ("file must have a file_id or file_data"),
+/// or a server that doesn't know the type ("unknown variant `file`",
+/// "unsupported content type"). Words about one PDF are not: its pages, its
+/// size, a limit, a policy, or a broken or protected file. That PDF is
+/// refused, not every PDF, and the server's own words say why.
 fn refuses_file_parts(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    lower.contains("file") || lower.contains("content")
+    let lower = refusal_words(text).to_ascii_lowercase();
+    let about_one_pdf = [
+        "page",
+        "too large",
+        "too big",
+        "too long",
+        "size",
+        "exceed",
+        "limit",
+        "maximum",
+        "policy",
+        "safety",
+        "encrypt",
+        "password",
+        "corrupt",
+        "damaged",
+        "could not be processed",
+        "unable to process",
+        "failed to process",
+    ]
+    .iter()
+    .any(|words| lower.contains(words));
+    !about_one_pdf
+        && [
+            "content part type",
+            "content type",
+            "part type",
+            "not one of the allowed values",
+            "file_id or file_data",
+            "valid string",
+            "must be a string",
+            "should be a string",
+            "expected a string",
+            "unknown variant",
+            "unsupported",
+            "not supported",
+        ]
+        .iter()
+        .any(|words| lower.contains(words))
+}
+
+/// The words of a refusal's body: in JSON, its text fields other than the
+/// request a server repeats back (Mistral's `input`, which holds the
+/// person's messages and the PDF's data, and may say anything); otherwise
+/// the body as it is.
+fn refusal_words(text: &str) -> String {
+    fn collect(value: &Value, words: &mut String) {
+        match value {
+            Value::String(text) => {
+                words.push_str(text);
+                words.push('\n');
+            }
+            Value::Array(items) => items.iter().for_each(|item| collect(item, words)),
+            Value::Object(fields) => fields
+                .iter()
+                .filter(|(name, _)| !matches!(name.as_str(), "input" | "body" | "request"))
+                .for_each(|(_, value)| collect(value, words)),
+            _ => {}
+        }
+    }
+    match serde_json::from_str::<Value>(text) {
+        Ok(value) => {
+            let mut words = String::new();
+            collect(&value, &mut words);
+            words
+        }
+        Err(_) => text.to_owned(),
+    }
 }
 
 /// Replaces each PDF `body` sends as a `file` part with the words that stand
@@ -9362,7 +9481,8 @@ mod tests {
             "{error}"
         );
         assert_eq!(state.0.lock().len(), 5);
-        // A refusal that is not about the PDFs stands as the server said it.
+        // A refusal that is not about the kind of part stands as the server
+        // said it, without asking again.
         let (provider, state, _) = server_for(
             "acme",
             "Acme",
@@ -9374,16 +9494,136 @@ mod tests {
             error.to_string().contains("content must not be empty"),
             "{error}"
         );
-        assert_eq!(state.0.lock().len(), 2);
-        // Still not learned: the next request tries the PDF again.
+        assert_eq!(state.0.lock().len(), 1);
+        // Not learned: the next request tries the PDF again.
         let _ = provider
             .stream(chat_with_a_read_pdf("acme-1"), CancellationToken::new())
             .await;
         assert!(
-            parts_of(&state.0.lock()[2])
+            parts_of(&state.0.lock()[1])
                 .iter()
                 .any(|part| part["type"] == "file")
         );
+    }
+
+    #[test]
+    fn refusals_of_file_parts_are_told_from_refusals_of_one_pdf() {
+        for refusal in [
+            // Gemini's OpenAI-compatible API, Groq, Mistral (which repeats
+            // the request back, the person's words among it) and DeepSeek,
+            // 2026-12-21.
+            r#"[{"error":{"code":400,"message":"Invalid content part type: file","status":"INVALID_ARGUMENT"}}]"#,
+            r#"{"error":{"message":"'messages.0' : for 'role:user' the following must be satisfied[('messages.0.content' : value must be a string) OR ('messages.0.content.1.type' : value is not one of the allowed values ['text'])]","type":"invalid_request_error"}}"#,
+            r#"{"detail":[{"type":"string_type","loc":["body","messages",0,"user","content","str"],"msg":"Input should be a valid string","input":[{"type":"text","text":"what is the page limit of this report?"},{"type":"file","file":{"filename":"size-chart.pdf","file_data":"data:application/pdf;base64,JVBERi0xLjQK"}}]}]}"#,
+            r#"{"error":{"message":".messages[3].content[1]: file must have a file_id or file_data (request_id: 1bb597bf)","type":"invalid_request_error"}}"#,
+            "Failed to deserialize the JSON body into the target type: messages[1]: unknown variant `file`, expected `text` or `image_url`",
+        ] {
+            assert!(super::refuses_file_parts(refusal), "{refusal}");
+        }
+        for refusal in [
+            r#"{"error":{"message":"Invalid file: the PDF has more than 100 pages","type":"invalid_request_error"}}"#,
+            r#"{"error":{"message":"File size exceeds the 32 MB limit"}}"#,
+            r#"{"error":{"code":"content_policy_violation","message":"The file was flagged by the content policy"}}"#,
+            r#"{"error":{"message":"The PDF is encrypted and could not be read"}}"#,
+            r#"{"error":{"message":"Unsupported file: the PDF is corrupted"}}"#,
+            r#"{"error":{"message":"messages: content must not be empty"}}"#,
+        ] {
+            assert!(!super::refuses_file_parts(refusal), "{refusal}");
+        }
+    }
+
+    const LONG_PDF: &str = "data:application/pdf;name=long.pdf;base64,JVBERi0xLjcK";
+
+    /// A server that reads PDFs, and refuses one too long for it.
+    async fn refuses_long_pdfs(
+        State(state): State<FixtureState>,
+        Json(request): Json<Value>,
+    ) -> axum::response::Response {
+        use axum::response::IntoResponse as _;
+        let long = parts_of(&request).iter().any(|part| {
+            part["file"]["file_data"]
+                .as_str()
+                .is_some_and(|data| data.ends_with("JVBERi0xLjcK"))
+        });
+        state.0.lock().push(request);
+        if long {
+            return (
+                axum::http::StatusCode::BAD_REQUEST,
+                Json(json!({"error":{"message":"Invalid file: the PDF has more than 100 pages","type":"invalid_request_error"}})),
+            )
+                .into_response();
+        }
+        (
+            [(CONTENT_TYPE, "text/event-stream")],
+            "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+        )
+            .into_response()
+    }
+
+    /// A server's refusal of one PDF (its pages here) stands in its own
+    /// words, and the next PDF goes to the model as a file.
+    #[tokio::test]
+    async fn a_refusal_of_one_pdf_leaves_pdfs_on_for_the_model() {
+        let (provider, state, _) = server_for(
+            "acme",
+            "Acme",
+            Router::new().route("/v1/chat/completions", post(refuses_long_pdfs)),
+        )
+        .await;
+        let mut long = chat_with_a_read_pdf("acme-1");
+        if let ProviderMessage::ToolResult { attachments, .. } = &mut long.messages[2] {
+            *attachments = vec![LONG_PDF.into()];
+        }
+        let error = refusal_of(&provider, long).await;
+        assert!(error.to_string().contains("more than 100 pages"), "{error}");
+        assert_eq!(state.0.lock().len(), 1, "not asked again without the PDF");
+        let events = provider
+            .stream(chat_with_a_read_pdf("acme-1"), CancellationToken::new())
+            .await
+            .unwrap()
+            .collect::<Vec<_>>()
+            .await;
+        assert!(events.iter().all(Result::is_ok), "{events:?}");
+        let requests = state.0.lock();
+        assert_eq!(requests.len(), 2);
+        let parts = parts_of(&requests[1]);
+        assert!(parts.iter().any(|part| part["type"] == "file"), "{parts:?}");
+        assert!(
+            parts.iter().all(|part| part["text"] != PDF_NOTE),
+            "{parts:?}"
+        );
+    }
+
+    /// OpenRouter and Z.ai read PDFs, and a Haarness router sends each
+    /// model's PDFs as it takes them: a refusal there stands as said, and the
+    /// next request still sends the PDF.
+    #[tokio::test]
+    async fn pdf_readers_and_routers_are_not_asked_again_without_pdfs() {
+        for id in ["openrouter", "zai", "router-home"] {
+            let (provider, state, _) = server_for(
+                id,
+                "Server",
+                Router::new().route("/v1/chat/completions", post(answered_ok)),
+            )
+            .await;
+            for sent in [1, 2] {
+                let error = refusal_of(&provider, chat_with_a_read_pdf("acme-1")).await;
+                assert!(
+                    error
+                        .to_string()
+                        .contains("file must have a file_id or file_data"),
+                    "{id}: {error}"
+                );
+                let requests = state.0.lock();
+                assert_eq!(requests.len(), sent, "{id}");
+                assert!(
+                    parts_of(requests.last().unwrap())
+                        .iter()
+                        .any(|part| part["type"] == "file"),
+                    "{id}"
+                );
+            }
+        }
     }
 
     async fn chat_completions_refused(
@@ -9462,21 +9702,22 @@ mod tests {
             assert_eq!(sent_chats, chats);
             assert!(requests.last().unwrap().get("input").is_some());
         }
-        // A server with no Responses API: said in words, and not remembered.
+        // A server with no Responses API, whose refusal names it: said in
+        // words, and not remembered.
         let (provider, state, base) = server_for(
             "acme",
             "Acme",
-            Router::new().route("/v1/chat/completions", post(chat_completions_refused)),
+            Router::new().route("/v1/chat/completions", post(responses_named)),
         )
         .await;
         for _ in 0..2 {
             let mut request = short_request();
-            request.model = "gpt-6-cyber".into();
+            request.model = "gpt-5.3-codex".into();
             let error = refusal_of(&provider, request).await;
             assert_eq!(
                 error.to_string(),
                 format!(
-                    "gpt-6-cyber answers only on the Responses API, which Acme doesn't offer at {base}/responses. Choose another model for this chat."
+                    "gpt-5.3-codex answers only on the Responses API, which Acme doesn't offer at {base}/responses. Choose another model for this chat."
                 )
             );
         }
@@ -9485,5 +9726,261 @@ mod tests {
             2,
             "each request tried Chat Completions"
         );
+        // Words that don't name the Responses API stand as the server said
+        // them when it has none: the model may answer on neither.
+        let (provider, _, _) = server_for(
+            "acme",
+            "Acme",
+            Router::new().route("/v1/chat/completions", post(chat_completions_refused)),
+        )
+        .await;
+        let mut request = short_request();
+        request.model = "gpt-6-cyber".into();
+        assert_eq!(
+            refusal_of(&provider, request).await.to_string(),
+            "provider error: HTTP 400 Bad Request: Model gpt-6-cyber does not support chat_completions"
+        );
+    }
+
+    async fn responses_named(
+        State(state): State<FixtureState>,
+        Json(request): Json<Value>,
+    ) -> (axum::http::StatusCode, Json<Value>) {
+        state.0.lock().push(request);
+        // OpenAI's words for GPT-5.3 Codex (2026-12-21).
+        (
+            axum::http::StatusCode::NOT_FOUND,
+            Json(
+                json!({"error":{"message":"This model is not supported in the v1/chat/completions endpoint. Use the v1/responses endpoint instead.","type":"invalid_request_error"}}),
+            ),
+        )
+    }
+
+    async fn not_a_chat_model(
+        State(state): State<FixtureState>,
+        Json(request): Json<Value>,
+    ) -> (axum::http::StatusCode, Json<Value>) {
+        let route = if request.get("input").is_some() {
+            "responses"
+        } else {
+            "chat"
+        };
+        state.0.lock().push(json!(route));
+        // OpenAI's words for a completion model, on either API.
+        let message = if route == "chat" {
+            "This is not a chat model and thus not supported in the v1/chat/completions endpoint. Did you mean to use v1/completions?"
+        } else {
+            "The model `davinci-002` is not supported with the Responses API."
+        };
+        (
+            axum::http::StatusCode::NOT_FOUND,
+            Json(json!({"error":{"message":message,"type":"invalid_request_error"}})),
+        )
+    }
+
+    /// A model that answers on neither API ("not a chat model") is tried on
+    /// the Responses API, whose refusal leaves the first words standing and
+    /// nothing learned.
+    #[tokio::test]
+    async fn a_model_that_is_no_chat_model_keeps_the_servers_words() {
+        let (provider, state, _) = server_for(
+            "acme",
+            "Acme",
+            Router::new()
+                .route("/v1/chat/completions", post(not_a_chat_model))
+                .route("/v1/responses", post(not_a_chat_model)),
+        )
+        .await;
+        for _ in 0..2 {
+            let mut request = short_request();
+            request.model = "davinci-002".into();
+            assert_eq!(
+                refusal_of(&provider, request).await.to_string(),
+                "provider error: HTTP 404 Not Found: This is not a chat model and thus not supported in the v1/chat/completions endpoint. Did you mean to use v1/completions?"
+            );
+        }
+        assert_eq!(
+            *state.0.lock(),
+            vec![
+                json!("chat"),
+                json!("responses"),
+                json!("chat"),
+                json!("responses")
+            ]
+        );
+    }
+
+    async fn responses_seen(
+        State(state): State<FixtureState>,
+        headers: axum::http::HeaderMap,
+        Json(request): Json<Value>,
+    ) -> axum::response::Response {
+        use axum::response::IntoResponse as _;
+        let effort = request["reasoning"]["effort"].clone();
+        state.0.lock().push(json!({
+            "authorization": headers.get("authorization").and_then(|value| value.to_str().ok()),
+            "effort": effort,
+        }));
+        if effort == "xhigh" {
+            return (
+                axum::http::StatusCode::BAD_REQUEST,
+                Json(json!({"error":{"message":"Unsupported value: 'xhigh' is not supported with the 'gpt-6-cyber' model. Supported values are: 'low', 'medium', and 'high'.","type":"invalid_request_error","param":"reasoning.effort","code":"unsupported_value"}})),
+            )
+                .into_response();
+        }
+        (
+            [(CONTENT_TYPE, "text/event-stream")],
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hi from responses\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":3,\"output_tokens\":2}}}\n\n",
+        )
+            .into_response()
+    }
+
+    /// The Responses API of a server without a key gets no `Authorization`
+    /// header, and a reasoning level it refused is not asked for again.
+    #[tokio::test]
+    async fn the_responses_api_is_reached_as_chat_completions_is() {
+        let state = FixtureState::default();
+        let router = Router::new()
+            .route("/v1/chat/completions", post(chat_completions_refused))
+            .route("/v1/responses", post(responses_seen))
+            .with_state(state.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let provider = OpenAiCompatibleProvider::new(CompatibleInstance {
+            id: "local".into(),
+            name: "Local".into(),
+            base_url: format!("http://{address}/v1"),
+            api_key: None,
+            models: vec!["gpt-6-cyber".into()],
+            discover_models: false,
+            server_output_limit: false,
+            replay_observed_reasoning: false,
+            model_defaults: CompatibleModelDefaults::default(),
+            assume_authenticated: true,
+            headers: crate::ProviderHeaders::default(),
+        });
+        for _ in 0..2 {
+            let mut request = short_request();
+            request.model = "gpt-6-cyber".into();
+            request.reasoning_effort = Some("xhigh".into());
+            let events = provider
+                .stream(request, CancellationToken::new())
+                .await
+                .unwrap()
+                .collect::<Vec<_>>()
+                .await;
+            let events: Vec<_> = events.into_iter().map(Result::unwrap).collect();
+            assert_eq!(text_of(&events), "hi from responses");
+        }
+        let seen = state.0.lock();
+        let responses: Vec<_> = seen
+            .iter()
+            .filter(|seen| seen.get("authorization").is_some())
+            .collect();
+        assert_eq!(
+            responses
+                .iter()
+                .map(|seen| seen["effort"].clone())
+                .collect::<Vec<_>>(),
+            vec![json!("xhigh"), json!("high"), json!("high")],
+            "the refused level is asked for once"
+        );
+        assert!(
+            responses.iter().all(|seen| seen["authorization"].is_null()),
+            "{responses:?}"
+        );
+    }
+
+    /// An xAI sign-in the Responses API refuses is renewed once, as on
+    /// Chat Completions.
+    #[tokio::test]
+    async fn a_refused_sign_in_is_renewed_on_the_responses_api() {
+        async fn chat() -> (axum::http::StatusCode, Json<Value>) {
+            (
+                axum::http::StatusCode::NOT_FOUND,
+                Json(
+                    json!({"error":{"message":"This model is not supported in the v1/chat/completions endpoint. Use the v1/responses endpoint instead."}}),
+                ),
+            )
+        }
+        async fn responses(headers: axum::http::HeaderMap) -> axum::response::Response {
+            use axum::response::IntoResponse as _;
+            if headers
+                .get("authorization")
+                .and_then(|value| value.to_str().ok())
+                == Some("Bearer access-new")
+            {
+                return (
+                    [(CONTENT_TYPE, "text/event-stream")],
+                    "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{}}\n\n",
+                )
+                    .into_response();
+            }
+            (
+                axum::http::StatusCode::UNAUTHORIZED,
+                Json(json!({"error": "Incorrect API key provided"})),
+            )
+                .into_response()
+        }
+        let calls = Arc::new(AtomicUsize::new(0));
+        let router = Router::new()
+            .route("/token", post(xai_refresh))
+            .with_state(calls.clone())
+            .route("/v1/chat/completions", post(chat))
+            .route("/v1/responses", post(responses));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let root = std::env::temp_dir().join(format!(
+            "haarness-xai-responses-{}-{}",
+            std::process::id(),
+            crate::auth::unix_millis()
+        ));
+        let store = Arc::new(CredentialStore::new(root.join("auth.json")));
+        let in_an_hour = crate::auth::unix_millis() + 3_600_000;
+        store
+            .set(
+                "xai",
+                &Credential::oauth("access-old".into(), "refresh-old".into(), in_an_hour, None),
+            )
+            .unwrap();
+        let mut provider = OpenAiCompatibleProvider::new(CompatibleInstance {
+            id: "xai".into(),
+            name: "xAI".into(),
+            base_url: format!("http://{address}/v1"),
+            api_key: None,
+            models: vec!["grok-test".into()],
+            discover_models: false,
+            server_output_limit: false,
+            replay_observed_reasoning: false,
+            model_defaults: CompatibleModelDefaults::default(),
+            assume_authenticated: false,
+            headers: crate::ProviderHeaders::default(),
+        })
+        .with_auth_store(Some(store.clone()));
+        provider.xai_oauth = Some(XaiOAuthClient::new(XaiOAuthConfig {
+            token_url: format!("http://{address}/token"),
+            device_url: format!("http://{address}/device"),
+            client_id: "test-client".into(),
+            scope: "test".into(),
+            user_agent: "haarness-test".into(),
+        }));
+        let mut request = short_request();
+        request.model = "grok-test".into();
+        let events = provider
+            .stream(request, CancellationToken::new())
+            .await
+            .unwrap()
+            .collect::<Vec<_>>()
+            .await;
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, Ok(ProviderEvent::TextDelta(text)) if text == "ok")),
+            "{events:?}"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let _ = std::fs::remove_dir_all(root);
     }
 }

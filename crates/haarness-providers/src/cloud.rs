@@ -645,7 +645,8 @@ fn copilot_model(entry: &serde_json::Value) -> Option<(ModelInfo, CopilotWire)> 
 /// together. Copilot often holds a model to a prompt far below its window
 /// (64,000 tokens of GPT-4o's or GPT-4.1's 128,000) and refuses a longer one
 /// ("prompt token count of 105923 exceeds the limit of 64000"), so a chat
-/// compacts before it gets there. A listed 0 says nothing about the model.
+/// compacts before it gets there: a twentieth below it, since Copilot counts
+/// the prompt with its own tokenizer. A listed 0 says nothing about the model.
 fn copilot_window(entry: &serde_json::Value) -> Option<u64> {
     let limit = |name: &str| {
         entry
@@ -654,8 +655,9 @@ fn copilot_window(entry: &serde_json::Value) -> Option<u64> {
             .filter(|tokens| *tokens > 0)
     };
     let window = limit("max_context_window_tokens");
-    let usable = limit("max_prompt_tokens")
-        .map(|prompt| prompt.saturating_add(limit("max_output_tokens").unwrap_or(0)));
+    let usable = limit("max_prompt_tokens").map(|prompt| {
+        (prompt - prompt / 20).saturating_add(limit("max_output_tokens").unwrap_or(0))
+    });
     match (window, usable) {
         (Some(window), Some(usable)) => Some(window.min(usable)),
         (window, usable) => window.or(usable),
@@ -1247,15 +1249,15 @@ mod tests {
         .unwrap();
         assert_eq!(
             limited.context_window,
-            Some(80_384),
-            "the prompt limit and the reply bound the usable window"
+            Some(60_800 + 16_384),
+            "the prompt limit, a twentieth below it, and the reply bound the usable window"
         );
         let (prompt_only, _) = model(serde_json::json!({
             "id":"gpt-4.1",
             "capabilities":{"limits":{"max_prompt_tokens":64_000}}
         }))
         .unwrap();
-        assert_eq!(prompt_only.context_window, Some(64_000));
+        assert_eq!(prompt_only.context_window, Some(60_800));
         let (roomy, _) = model(serde_json::json!({
             "id":"claude-test",
             "capabilities":{"limits":{

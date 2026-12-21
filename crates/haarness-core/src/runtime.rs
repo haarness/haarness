@@ -208,6 +208,23 @@ fn compaction_input_limit(
     safety_limit.min(threshold_limit)
 }
 
+/// The compaction threshold for a model with `ceiling` learned of it: below
+/// its window (as stated, or as a refusal showed it) less the room for the
+/// reply, and below the prompt its provider takes.
+fn learned_compaction_limit(
+    settings: &crate::CompactionSettings,
+    ceiling: crate::request_ceilings::Ceiling,
+    metadata: Option<&haarness_protocol::ModelInfo>,
+) -> u64 {
+    ceiling.within_prompt(compaction_input_limit(
+        settings,
+        ceiling
+            .context_window(stated_window(metadata))
+            .unwrap_or(128_000),
+        metadata.and_then(|info| info.max_output_tokens),
+    ))
+}
+
 /// The next request's context against the model's limits.
 #[derive(Debug, Clone, Copy)]
 pub struct ContextUsage {
@@ -6565,13 +6582,10 @@ impl AgentRuntime {
         let components = self.components();
         let models = components.providers.models(provider);
         let metadata = model_metadata(&models, model);
-        compaction_input_limit(
+        learned_compaction_limit(
             &components.config.compaction,
-            self.request_ceilings
-                .get(provider, model)
-                .context_window(stated_window(metadata))
-                .unwrap_or(128_000),
-            metadata.and_then(|info| info.max_output_tokens),
+            self.request_ceilings.get(provider, model),
+            metadata,
         )
     }
 
@@ -12218,15 +12232,16 @@ impl RunnerTask {
             && !is_provider_oversized_request(error)
         {
             let refused = tokens::context(&items, Tokenizer::for_model(model)).tokens;
-            if let Some(window) = crate::request_ceilings::shown_window(message, refused)
-                && self
-                    .request_ceilings
-                    .learn_window(provider.id(), model, window)
+            if self
+                .request_ceilings
+                .learn_from_refusal(provider.id(), model, message, refused)
             {
+                let ceiling = self.request_ceilings.get(provider.id(), model);
                 tracing::info!(
                     thread = %self.thread.id,
                     turn = %self.turn.id,
-                    window,
+                    window = ?ceiling.window,
+                    prompt = ?ceiling.prompt,
                     refused,
                     "the provider refused the request as longer than the model takes; compacting below that from now on"
                 );
@@ -12234,13 +12249,10 @@ impl RunnerTask {
         }
         let models = self.providers.models(provider.id());
         let metadata = model_metadata(&models, model);
-        let input_limit = compaction_input_limit(
+        let input_limit = learned_compaction_limit(
             &self.config.compaction,
-            self.request_ceilings
-                .get(provider.id(), model)
-                .context_window(stated_window(metadata))
-                .unwrap_or(128_000),
-            metadata.and_then(|info| info.max_output_tokens),
+            self.request_ceilings.get(provider.id(), model),
+            metadata,
         );
         request_fits(
             &self.config.compaction,
@@ -12692,15 +12704,10 @@ impl RunnerTask {
                 if self.config.compaction.enabled && !has_unconsumed_queued && !summary_failed {
                     let provider_models = self.providers.models(provider_id);
                     let model_info = model_metadata(&provider_models, &model);
-                    let context_window = self
-                        .request_ceilings
-                        .get(provider_id, &model)
-                        .context_window(stated_window(model_info))
-                        .unwrap_or(128_000);
-                    let budget = compaction_input_limit(
+                    let budget = learned_compaction_limit(
                         &self.config.compaction,
-                        context_window,
-                        model_info.and_then(|info| info.max_output_tokens),
+                        self.request_ceilings.get(provider_id, &model),
+                        model_info,
                     );
                     let context = tokens::context(&items, Tokenizer::for_model(&model)).tokens;
                     if just_compacted {
@@ -26892,6 +26899,39 @@ mod tests {
             super::compaction_input_limit(&configured, 128_000, Some(16_000)),
             78_000
         );
+    }
+
+    /// GitHub Copilot holds GPT-4o to a 64,000-token prompt with 16,384
+    /// tokens of reply beside it. Its refusal of a longer prompt is learned
+    /// as a limit on the prompt, so a chat compacts a little below 64,000,
+    /// not below 64,000 less the reply's room again (47,616).
+    #[test]
+    fn copilots_prompt_limit_keeps_compaction_near_it_after_a_refusal() {
+        let settings = crate::CompactionSettings::default();
+        let refusal = "HTTP 400 Bad Request: [model_max_prompt_tokens_exceeded] prompt token count of 66210 exceeds the limit of 64000";
+        // The window as Haarness reads Copilot's catalog (95% of the
+        // prompt, and the reply), and as an older Haarness read it.
+        for window in [60_800 + 16_384, 64_000 + 16_384] {
+            let mut gpt_4o = model_info("gpt-4o", window);
+            gpt_4o.max_output_tokens = Some(16_384);
+            let ceilings = crate::request_ceilings::RequestCeilings::default();
+            let before = super::learned_compaction_limit(
+                &settings,
+                ceilings.get("github-copilot", "gpt-4o"),
+                Some(&gpt_4o),
+            );
+            assert!((60_800..=64_000).contains(&before), "{window}: {before}");
+            assert!(ceilings.learn_from_refusal("github-copilot", "gpt-4o", refusal, 66_000));
+            let after = super::learned_compaction_limit(
+                &settings,
+                ceilings.get("github-copilot", "gpt-4o"),
+                Some(&gpt_4o),
+            );
+            assert!(
+                (64_000 * 93 / 100..=64_000).contains(&after),
+                "{window}: {after}"
+            );
+        }
     }
 
     #[test]

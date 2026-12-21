@@ -316,6 +316,7 @@ impl ModelProvider for GeminiProvider {
             crate::sse::send(self.client.post(url).headers(headers).json(&body), limits).await?;
         let trace = crate::RequestTrace::of(&response);
         let provider_id = self.id.clone();
+        let writes_uncounted = writes_cache_uncounted(&request.model);
         let mut events = json_stream(response, &trace, cancel, limits);
         Ok(Box::pin(try_stream! {
             let mut call_index = 0_u64;
@@ -352,7 +353,7 @@ impl ModelProvider for GeminiProvider {
                         }
                     }
                 }
-                if let Some(usage)=event.get("usageMetadata") { yield ProviderEvent::Usage { input_tokens:usage["promptTokenCount"].as_u64().unwrap_or(0),output_tokens:usage["candidatesTokenCount"].as_u64().unwrap_or(0)+usage["thoughtsTokenCount"].as_u64().unwrap_or(0),cache_read_tokens:usage["cachedContentTokenCount"].as_u64().unwrap_or(0),cache_write_tokens:0 }; }
+                if let Some(usage)=event.get("usageMetadata") { yield gemini_usage(usage, writes_uncounted); }
                 if event.pointer("/candidates/0/finishReason").is_some() {
                     let reason = event.pointer("/candidates/0/finishReason").and_then(Value::as_str).unwrap_or("completed");
                     trace.mark_finished();
@@ -388,12 +389,43 @@ pub(crate) fn without_max_items(mut schema: Value) -> Value {
     schema
 }
 
-/// The generation a Gemini model id names: 3 for `gemini-3.8-flash` and
-/// `gemini-3-pro-preview`, 4 for `gemini-4-argon`, nothing for an alias such
-/// as `gemini-flash-latest`. A `models/` or provider prefix is ignored.
+/// Whether Google bills cache writes for `model` without counting them:
+/// from 2027-01-12, "cache writes on all Gemini 4 models cost 1.25x your
+/// service tier's base input rate" (its pricing page, 2026-12-21), while a
+/// response's usage names only the tokens read from the cache. Helium is
+/// taken as one of them: Google lists it beside them for caching, and
+/// `gemini-4-helium` answers as it.
+fn writes_cache_uncounted(model: &str) -> bool {
+    gemini_generation(model).is_some_and(|generation| generation >= 4)
+}
+
+/// A Gemini usage report's counts. Where writes go uncounted (see
+/// [`writes_cache_uncounted`]), every prompt token not read from the cache
+/// is counted as written: Google writes no more than those, so a request's
+/// price is never shown below what Google charges. The price table's write
+/// rate is the input rate until writes cost more.
+fn gemini_usage(usage: &Value, writes_uncounted: bool) -> ProviderEvent {
+    let count = |name: &str| usage[name].as_u64().unwrap_or(0);
+    let input_tokens = count("promptTokenCount");
+    let cache_read_tokens = count("cachedContentTokenCount").min(input_tokens);
+    ProviderEvent::Usage {
+        input_tokens,
+        output_tokens: count("candidatesTokenCount") + count("thoughtsTokenCount"),
+        cache_read_tokens,
+        cache_write_tokens: if writes_uncounted {
+            input_tokens - cache_read_tokens
+        } else {
+            0
+        },
+    }
+}
+
 /// The element names Gemini 4's models go by.
 const GEMINI_4_ELEMENTS: &[&str] = &["hydrogen", "helium", "carbon", "neon", "argon"];
 
+/// The generation a Gemini model id names: 3 for `gemini-3.8-flash` and
+/// `gemini-3-pro-preview`, 4 for `gemini-4-argon`, nothing for an alias such
+/// as `gemini-flash-latest`. A `models/` or provider prefix is ignored.
 fn gemini_generation(id: &str) -> Option<u32> {
     gemini_version(id).map(|(generation, _)| generation)
 }
@@ -402,7 +434,7 @@ fn gemini_generation(id: &str) -> Option<u32> {
 /// (4, 0) for `gemini-4-argon`. A model named after an element without a
 /// number is a Gemini 4 model: Google released Helium as `gemini-helium`
 /// (2026-12-18), and `gemini-4-helium` answers as the same model.
-fn gemini_version(id: &str) -> Option<(u32, u32)> {
+pub(crate) fn gemini_version(id: &str) -> Option<(u32, u32)> {
     let name = id.rsplit('/').next()?.strip_prefix("gemini-")?;
     if GEMINI_4_ELEMENTS
         .iter()
@@ -859,6 +891,64 @@ mod tests {
 
     #[derive(Clone, Default)]
     struct FixtureState(Arc<Mutex<Vec<Value>>>);
+
+    /// Gemini 4's cache writes cost more than input from 2027-01-12 and go
+    /// uncounted: every prompt token not read from the cache counts as
+    /// written, so the price shown is never below Google's charge. Older
+    /// Gemini models count none.
+    #[test]
+    fn gemini_4_prompt_tokens_not_read_from_the_cache_count_as_written() {
+        for model in [
+            "gemini-4-neon",
+            "gemini-4-hydrogen",
+            "gemini-4-carbon",
+            "gemini-4-argon",
+            "gemini-helium",
+            "gemini-4-helium",
+            "models/gemini-helium",
+        ] {
+            assert!(super::writes_cache_uncounted(model), "{model}");
+        }
+        for model in [
+            "gemini-3.8-flash",
+            "gemini-3.1-pro-preview",
+            "gemini-2.5-pro",
+            "gemini-flash-latest",
+        ] {
+            assert!(!super::writes_cache_uncounted(model), "{model}");
+        }
+        let usage = json!({
+            "promptTokenCount": 100_000,
+            "cachedContentTokenCount": 60_000,
+            "candidatesTokenCount": 1_500,
+            "thoughtsTokenCount": 500
+        });
+        let ProviderEvent::Usage {
+            input_tokens,
+            output_tokens,
+            cache_read_tokens,
+            cache_write_tokens,
+        } = super::gemini_usage(&usage, true)
+        else {
+            panic!("a usage event");
+        };
+        assert_eq!(
+            (
+                input_tokens,
+                output_tokens,
+                cache_read_tokens,
+                cache_write_tokens
+            ),
+            (100_000, 2_000, 60_000, 40_000)
+        );
+        let ProviderEvent::Usage {
+            cache_write_tokens, ..
+        } = super::gemini_usage(&usage, false)
+        else {
+            panic!("a usage event");
+        };
+        assert_eq!(cache_write_tokens, 0);
+    }
 
     #[test]
     fn the_gemini_api_takes_the_default_image_budget() {

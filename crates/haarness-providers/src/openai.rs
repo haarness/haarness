@@ -212,9 +212,18 @@ impl OpenAiProvider {
     /// such as GitHub Copilot's: no sign-in renewal and no account catalog.
     pub(crate) fn for_endpoint(endpoint: String, key: String) -> Self {
         Self {
+            api_key: Some(SecretString::from(key)),
+            ..Self::for_keyless_endpoint(endpoint)
+        }
+    }
+
+    /// A Responses endpoint whose requests carry the key they are sent with
+    /// (see [`Self::stream_with_key`]).
+    pub(crate) fn for_keyless_endpoint(endpoint: String) -> Self {
+        Self {
             client: reqwest::Client::new(),
             endpoint,
-            api_key: Some(SecretString::from(key)),
+            api_key: None,
             auth_store: None,
             oauth: OpenAiOAuthClient::default(),
             refresh_lock: Arc::default(),
@@ -368,6 +377,9 @@ impl OpenAiProvider {
 
 enum RequestAuth {
     Api(String),
+    /// A server that takes requests without a key (see
+    /// [`OpenAiProvider::stream_with_key`]).
+    Keyless,
     OAuth {
         access: String,
         account_id: Option<String>,
@@ -632,8 +644,34 @@ impl ModelProvider for OpenAiProvider {
         request: ProviderRequest,
         cancel: CancellationToken,
     ) -> CoreResult<ProviderStream> {
-        let limits = request.parameters.limits;
         let auth = self.request_auth().await?;
+        self.stream_as(auth, request, cancel).await
+    }
+}
+
+impl OpenAiProvider {
+    /// `request` on this Responses endpoint with `key` as its bearer, or with
+    /// no `Authorization` header when there is none: a Chat Completions
+    /// provider's model that answers only here (see
+    /// `OpenAiCompatibleProvider::stream_responses`), whose key that provider
+    /// holds and renews.
+    pub(crate) async fn stream_with_key(
+        &self,
+        key: Option<String>,
+        request: ProviderRequest,
+        cancel: CancellationToken,
+    ) -> CoreResult<ProviderStream> {
+        let auth = key.map_or(RequestAuth::Keyless, RequestAuth::Api);
+        self.stream_as(auth, request, cancel).await
+    }
+
+    async fn stream_as(
+        &self,
+        auth: RequestAuth,
+        request: ProviderRequest,
+        cancel: CancellationToken,
+    ) -> CoreResult<ProviderStream> {
+        let limits = request.parameters.limits;
         let subscription = matches!(auth, RequestAuth::OAuth { .. });
         let model = {
             let accepted = self.chatgpt_accepted.read().unwrap().clone();
@@ -775,6 +813,7 @@ impl ModelProvider for OpenAiProvider {
         let post = |body: &Value| {
             let mut request = match &auth {
                 RequestAuth::Api(key) => self.client.post(&self.endpoint).bearer_auth(key),
+                RequestAuth::Keyless => self.client.post(&self.endpoint),
                 RequestAuth::OAuth {
                     access,
                     account_id,
