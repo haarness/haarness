@@ -22,8 +22,9 @@ checks each call's result as the chat records it (`is_error` included):
 - passed locators: a second `@@ def start():` for a second change in
   `start` applies there; one whose lines are past the end of `start` (in
   `stop` and `restart`), a locator only a comment before the cursor holds
-  or one that is part of two earlier lines are refused, and nothing is
-  written. A hunk whose lines are only above the line its locator names
+  or one that is part of two earlier lines are refused, and so is one
+  whose next lines are indented with spaces where `start` has a tab;
+  nothing is written. A hunk whose lines are only above the line its locator names
   is refused; one that reaches it (a decorator) applies. A locator held
   only inside a longer name in one line names no line.
 - indentation: a hunk indented two spaces a level where the file has four
@@ -229,6 +230,10 @@ try:
             "is not after the line its @@ line \"def b():\" names (line 3): \"    go()\" is at line 2, above it")
     refused("foo.py", "class FooBar:\n    x = 1\nclass Baz:\n    x = 1\n", "@@ class Foo\n-    x = 1\n+    x = 2\n",
             "\"class Foo\" is part of line 1, and does not name it")
+    mixed = "\tfunction start() {\n\t\tgo();\n    }\n    function stop() {\n        go();\n    }\n" \
+            "    function restart() {\n        go();\n    }\n"
+    refused("runs.js", mixed, "@@ function start() {\n-\t\tgo();\n+\t\tbegin();\n"
+            "@@ function start() {\n-        go();\n+        again();\n", "none of them is in the block it opens")
     (workspace / "runs.py").write_text("def start():\n    go()\n\n    go()\n\ndef stop():\n    go()\n")
     second = patch("runs.py", begin + "@@ def start():\n-    go()\n+    again()\n")
     assert not second["is_error"], second

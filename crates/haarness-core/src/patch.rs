@@ -492,8 +492,8 @@ fn adds_text(body: &[HunkLine]) -> bool {
 ///   file.
 /// - A locator that names a line the hunks before it have passed (`@@ def
 ///   start():` again, for a second change in it) is such a hunk while its
-///   lines are still in the block that line opens: no line between them
-///   with text is indented as little as that line, or less.
+///   lines are still in the block that line opens: every line between
+///   them with text is indented under it (by its indentation and more).
 ///
 /// Otherwise the locator names no place (the file does not have it, it is
 /// only part of several lines, or the block it names has ended), as a bare
@@ -549,9 +549,13 @@ fn place(
         // before this one have passed.
         Some((header, _)) => match locate(lines, 0, header) {
             Locator::Names(line) => {
-                let depth = indentation(&lines[line].text).len();
+                // Under it: indented more, by what it is indented and then
+                // more (a tab is no shorter than four spaces).
+                let opener = indentation(&lines[line].text);
                 let in_block = lines[line + 1..starts[0]].iter().all(|between| {
-                    between.text.trim().is_empty() || indentation(&between.text).len() > depth
+                    let inner = indentation(&between.text);
+                    between.text.trim().is_empty()
+                        || (inner.len() > opener.len() && inner.starts_with(opener))
                 });
                 if anchored && in_block {
                     return at((closeness, starts));
@@ -1385,6 +1389,31 @@ five\n\
             )
             .unwrap(),
             "fn start() {\n    begin();\n    again();\n}\n\nfn stop() {\n    go();\n}\n"
+        );
+    }
+
+    #[test]
+    fn a_block_ends_at_a_line_not_indented_under_the_line_that_opens_it() {
+        // Tabs in `start`, spaces after it: four spaces are more bytes than
+        // one tab, and still not under it, so `start`'s block has ended.
+        let file = "\tfunction start() {\n\t\tgo();\n    }\n    function stop() {\n        go();\n    }\n    function restart() {\n        go();\n    }\n";
+        let error = patched(
+            file,
+            "@@ function start() {\n-\t\tgo();\n+\t\tbegin();\n@@ function start() {\n-        go();\n+        again();\n",
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("names line 1, which the hunks before it have passed, and none of them is in the block it opens"),
+            "{error}"
+        );
+        // Lines under the tab, whatever follows it, are in the block.
+        assert_eq!(
+            patched(
+                "\tfunction start() {\n\t\tgo();\n\t    go();\n\t}\n\tfunction stop() {\n\t    go();\n\t}\n",
+                "@@ function start() {\n-\t\tgo();\n+\t\tbegin();\n@@ function start() {\n-\t    go();\n+\t    again();\n",
+            )
+            .unwrap(),
+            "\tfunction start() {\n\t\tbegin();\n\t    again();\n\t}\n\tfunction stop() {\n\t    go();\n\t}\n"
         );
     }
 
