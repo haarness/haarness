@@ -446,7 +446,7 @@ pub struct VersionUsage {
 
 /// The most of a tool's error output read back for usage statistics, which
 /// keep less still.
-const TOOL_ERROR_READ: usize = 2_000;
+pub const TOOL_ERROR_READ: usize = 2_000;
 /// The result a tool call has when the person stopped its turn while it ran.
 const STOPPED_CALL: &str = "operation cancelled";
 

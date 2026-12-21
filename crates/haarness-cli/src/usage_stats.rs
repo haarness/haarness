@@ -459,27 +459,40 @@ fn reported_tool_errors(rows: &[haarness_insights::ToolError]) -> Vec<Value> {
         if !TOOL_ERROR_WORDS_OF.contains(&row.tool.as_str()) && !browser {
             continue;
         }
+        // Values after `expected` are Haarness's own only in a built-in
+        // tool's schema; StructuredOutput's is the caller's.
+        let schema = (BUILTIN_TOOLS.contains(&row.tool.as_str()) || browser)
+            && row.tool != haarness_core::STRUCTURED_OUTPUT_TOOL_NAME;
+        let cut = row.output.chars().count() >= haarness_insights::TOOL_ERROR_READ;
+        let masking = |mask, paths, output: &str| Masking {
+            mask,
+            paths,
+            schema,
+            cut: cut && output.len() == row.output.len(),
+        };
         let output = match without_hooks(&row.output) {
             None => std::borrow::Cow::Borrowed(HOOK_REFUSAL),
-            Some(output) if browser => match browser_words(output) {
+            Some(output) if browser => match browser_words(output, masking("<text>", true, output))
+            {
                 Some(words) => std::borrow::Cow::Owned(words),
                 None => continue,
             },
             // A patch's refusal quotes lines of the person's file or patch.
             Some(output) if row.tool == "apply_patch" => {
-                std::borrow::Cow::Owned(quoted_masked(output, "<code>", false))
+                std::borrow::Cow::Owned(quoted_masked(output, masking("<code>", false, output)))
             }
             Some(output) if matches!(row.tool.as_str(), "bash_output" | "bash_stop") => {
-                std::borrow::Cow::Owned(command_words(output))
+                std::borrow::Cow::Owned(command_words(output, masking("<text>", true, output)))
             }
             Some(output) if row.tool == "preview" => std::borrow::Cow::Owned(quoted_masked(
                 &MISSING_FILE.replace_all(output, "File not found: <path>"),
-                "<text>",
-                true,
+                masking("<text>", true, output),
             )),
             // Any tool's refusal can quote a model's value, a pattern, a
             // path or a permission rule.
-            Some(output) => std::borrow::Cow::Owned(quoted_masked(output, "<text>", true)),
+            Some(output) => {
+                std::borrow::Cow::Owned(quoted_masked(output, masking("<text>", true, output)))
+            }
         };
         let reported = reported_model(&row.provider, &row.model);
         let message = scrub::words(
@@ -570,119 +583,206 @@ const FIXED_QUOTED: &[&str] = &[
     "url",
 ];
 
+/// The masks the statistics put where an error quotes text: kept when
+/// they are quoted, as one is in a browser key's `"<key>"`.
+const OWN_MASKS: &[&str] = &["<code>", "<id>", "<key>", "<path>", "<text>"];
+
 /// Whether `quoted` is Haarness's own fixed wording, kept as it is: one of
-/// [`FIXED_QUOTED`] or a built-in tool's name, a mask the statistics put
-/// there (`<key>`), or punctuation alone (`' '`, `'-'`, `` `..` ``).
+/// [`FIXED_QUOTED`] or a built-in tool's name, one of [`OWN_MASKS`], or
+/// punctuation alone (`' '`, `'-'`, `` `..` ``).
 fn fixed_quote(quoted: &str) -> bool {
     !quoted.chars().any(char::is_alphanumeric)
         || FIXED_QUOTED.contains(&quoted)
         || BUILTIN_TOOLS.contains(&quoted)
-        || quoted
-            .strip_prefix('<')
-            .and_then(|inner| inner.strip_suffix('>'))
-            .is_some_and(|inner| !inner.is_empty() && inner.chars().all(|c| c.is_ascii_lowercase()))
+        || OWN_MASKS.contains(&quoted)
 }
 
-/// The length in bytes of the quoted text that starts at `at` in `words`,
-/// quotes included, within its line: in double quotes (escapes read), in
-/// backticks, or in single quotes that are no apostrophes (one opens after
-/// no letter and before no space; one closes after no space and before no
-/// letter, so `file's` and `' '` quote nothing).
-fn quoted_len(words: &str, at: usize) -> Option<usize> {
+/// How [`quoted_masked`] reads a tool's error words.
+#[derive(Clone, Copy)]
+struct Masking<'a> {
+    /// What stands for quoted text that is no path.
+    mask: &'a str,
+    /// Whether quoted text that reads as a path stands as `<path>`.
+    paths: bool,
+    /// Whether the values a refusal lists after `expected one of` or
+    /// `expected` are from a built-in tool's own schema, and stay.
+    schema: bool,
+    /// Whether the words were cut short (insights keeps the first
+    /// [`haarness_insights::TOOL_ERROR_READ`] characters), so nothing on
+    /// their last line is known to close a quote.
+    cut: bool,
+}
+
+/// Whether `character` can be part of a word, for where quotes open and close.
+fn in_a_word(character: char) -> bool {
+    character.is_alphanumeric() || character == '_'
+}
+
+/// The byte offsets in `line`, which opens with `quote`, of the quotes that
+/// can close it, first to last: unescaped (for a double quote), before no
+/// letter, and for a single quote after no space and before no other
+/// single quote (so `file's` and `' '` quote nothing).
+fn closes(line: &str, quote: char) -> Vec<usize> {
+    let mut found = Vec::new();
+    let mut escaped = false;
+    let mut previous = quote;
+    for (index, character) in line.char_indices().skip(1) {
+        if character == quote
+            && !escaped
+            && line[index + 1..]
+                .chars()
+                .next()
+                .is_none_or(|after| !in_a_word(after) && (quote != '\'' || after != '\''))
+            && (quote != '\'' || (index > 1 && !previous.is_whitespace()))
+        {
+            found.push(index);
+        }
+        escaped = quote == '"' && !escaped && character == '\\';
+        previous = character;
+    }
+    found
+}
+
+/// Whether the quoted text `text` holds its own quote character (unescaped,
+/// and for a single quote not inside a word as an apostrophe is), so where
+/// it seems to close may be inside it: `` `x = `acme` + 1` ``.
+fn holds_quote(text: &str, quote: char) -> bool {
+    let mut escaped = false;
+    let mut previous = quote;
+    for character in text.chars() {
+        if character == quote && !escaped && (quote != '\'' || !in_a_word(previous)) {
+            return true;
+        }
+        escaped = quote == '"' && !escaped && character == '\\';
+        previous = character;
+    }
+    false
+}
+
+/// What the character at `at` in `words` opens.
+enum Quoted {
+    /// No quoted text: no quote, or an apostrophe (a single quote opens
+    /// only after no letter and before no space).
+    Not,
+    /// Quoted text that the first of these closes, which are the offsets
+    /// from `at` of the quotes on its line that can close it (see
+    /// [`closes`]).
+    Closed(Vec<usize>),
+    /// Quoted text that nothing on its line closes, or on the last line of
+    /// words that were cut short.
+    Open,
+}
+
+fn quoted(words: &str, at: usize, cut: bool) -> Quoted {
     let rest = &words[at..];
     let line = &rest[..rest.find('\n').unwrap_or(rest.len())];
-    let in_a_word = |character: char| character.is_alphanumeric() || character == '_';
-    match line.chars().next()? {
-        '"' => {
-            let mut escaped = false;
-            for (index, character) in line.char_indices().skip(1) {
-                match character {
-                    _ if escaped => escaped = false,
-                    '\\' => escaped = true,
-                    '"' => return Some(index + 1),
-                    _ => {}
-                }
-            }
-            None
-        }
-        '`' => line[1..].find('`').map(|end| end + 2),
+    let Some(quote) = line.chars().next() else {
+        return Quoted::Not;
+    };
+    let opens = match quote {
+        '"' | '`' => true,
         '\'' => {
-            let opens = words[..at]
+            words[..at]
                 .chars()
                 .next_back()
                 .is_none_or(|before| !in_a_word(before) && before != '\'')
                 && line[1..]
                     .chars()
                     .next()
-                    .is_some_and(|first| !first.is_whitespace() && first != '\'');
-            if !opens {
-                return None;
-            }
-            let mut previous = '\'';
-            for (index, character) in line.char_indices().skip(1) {
-                if character == '\''
-                    && index > 1
-                    && !previous.is_whitespace()
-                    && line[index + 1..]
-                        .chars()
-                        .next()
-                        .is_none_or(|after| !in_a_word(after) && after != '\'')
-                {
-                    return Some(index + 1);
-                }
-                previous = character;
-            }
-            None
+                    .is_some_and(|first| !first.is_whitespace() && first != '\'')
         }
-        _ => None,
+        _ => false,
+    };
+    if !opens {
+        return Quoted::Not;
+    }
+    let closes = closes(line, quote);
+    if closes.is_empty() || (cut && line.len() == rest.len()) {
+        Quoted::Open
+    } else {
+        Quoted::Closed(closes)
     }
 }
+
+/// How apply_patch says what a patch began with instead of its first
+/// marker: the person's line, quoted in backticks it may hold itself.
+const FIRST_LINE_WAS: &str = "the first line was `";
 
 /// `words` with the text they quote (in double quotes, backticks or single
 /// quotes: a model's value, a person's file, path, pattern or rule) masked:
 /// as `<path>` when it reads as a path and `paths` is set, else as `mask`.
 /// Haarness's own fixed wording stays ([`fixed_quote`]), and so do the
 /// values a built-in tool's schema allows, which a refusal lists after
-/// `expected one of` or `expected`.
-fn quoted_masked(words: &str, mask: &str, paths: bool) -> String {
+/// `expected one of` or `expected`. Where the words cannot say where
+/// quoted text ends, more is masked: to the end of the line when nothing
+/// closes it there (it was cut short, or the quote is the person's), to the
+/// last close on the line when it holds its own quote character, and after
+/// apply_patch's "the first line was `".
+fn quoted_masked(words: &str, masking: Masking) -> String {
     let mut masked = String::with_capacity(words.len());
     let mut at = 0;
     while let Some(character) = words[at..].chars().next() {
         let rest = &words[at..];
-        if let Some(listed) = rest
-            .starts_with("expected one of [")
-            .then(|| rest.find(']'))
-            .flatten()
-            .filter(|end| !rest[..*end].contains('\n'))
+        let line = &rest[..rest.find('\n').unwrap_or(rest.len())];
+        if masking.schema
+            && let Some(listed) = rest
+                .starts_with("expected one of [")
+                .then(|| line.find(']'))
+                .flatten()
         {
             masked.push_str(&rest[..=listed]);
             at += listed + 1;
             continue;
         }
-        if let Some(allowed) = rest
-            .strip_prefix("expected ")
-            .and_then(|_| quoted_len(words, at + "expected ".len()))
+        if masking.schema
+            && rest.starts_with("expected ")
+            && let Quoted::Closed(closes) = quoted(words, at + "expected ".len(), masking.cut)
+            && !holds_quote(
+                &rest["expected ".len() + 1.."expected ".len() + closes[0]],
+                rest["expected ".len()..].chars().next().unwrap_or_default(),
+            )
         {
-            let end = "expected ".len() + allowed;
+            let end = "expected ".len() + closes[0] + 1;
             masked.push_str(&rest[..end]);
             at += end;
             continue;
         }
-        let Some(len) = quoted_len(words, at) else {
-            masked.push(character);
-            at += character.len_utf8();
+        if line.starts_with(FIRST_LINE_WAS) {
+            masked.push_str(FIRST_LINE_WAS);
+            masked.push_str(masking.mask);
+            masked.push('`');
+            at += line.len();
             continue;
+        }
+        let len = match quoted(words, at, masking.cut) {
+            Quoted::Not => {
+                masked.push(character);
+                at += character.len_utf8();
+                continue;
+            }
+            Quoted::Closed(closes) => {
+                let first = &line[1..closes[0]];
+                if fixed_quote(first) {
+                    masked.push_str(&line[..=closes[0]]);
+                    at += closes[0] + 1;
+                    continue;
+                }
+                Some(if holds_quote(first, character) {
+                    closes[closes.len() - 1] + 1
+                } else {
+                    closes[0] + 1
+                })
+            }
+            Quoted::Open => None,
         };
-        let quoted = &rest[1..len - 1];
-        if fixed_quote(quoted) {
-            masked.push_str(&rest[..len]);
-        } else {
-            let path = paths && (quoted.contains(['/', '\\']) || quoted.starts_with('~'));
-            masked.push(character);
-            masked.push_str(if path { "<path>" } else { mask });
+        let quoted = &line[1..len.map_or(line.len(), |len| len - 1)];
+        let path = masking.paths && (quoted.contains(['/', '\\']) || quoted.starts_with('~'));
+        masked.push(character);
+        masked.push_str(if path { "<path>" } else { masking.mask });
+        if len.is_some() {
             masked.push(character);
         }
-        at += len;
+        at += len.unwrap_or(line.len());
     }
     masked
 }
@@ -723,13 +823,14 @@ static COMMAND_ID: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(
 /// What of a `bash_output` or `bash_stop` refusal is Haarness's own words:
 /// its first line, without the chat's commands it lists (their command
 /// lines among them), ids and quoted text masked.
-fn command_words(output: &str) -> String {
+fn command_words(output: &str, masking: Masking) -> String {
     let first = output.lines().next().unwrap_or_default();
     let first = first
         .split(" This chat's commands are:")
         .next()
         .unwrap_or_default();
-    let first = quoted_masked(first, "<text>", true);
+    let cut = masking.cut && first.len() == output.len();
+    let first = quoted_masked(first, Masking { cut, ..masking });
     let first = SIGNAL.replace_all(&first, "${1}<text>");
     COMMAND_ID
         .replace_all(&first, |found: &regex::Captures| {
@@ -762,7 +863,7 @@ static PRESSED_KEY: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new
 /// is an error a script threw in the page: of one of Haarness's own (an
 /// `Error` its select, check or fill threw), the first line, which says
 /// what was wrong; `None` for a page script's.
-fn browser_words(output: &str) -> Option<String> {
+fn browser_words(output: &str, masking: Masking) -> Option<String> {
     let mut own = output.split(" Details:").next().unwrap_or_default();
     if STACK_LINE.is_match(own) || own.contains("<anonymous>") {
         let first = own.lines().next().unwrap_or_default();
@@ -771,10 +872,10 @@ fn browser_words(output: &str) -> Option<String> {
         }
         own = first;
     }
+    let cut = masking.cut && own.len() == output.len();
     Some(quoted_masked(
         &PRESSED_KEY.replace_all(own, "Unknown key$1 \"<key>\""),
-        "<text>",
-        true,
+        Masking { cut, ..masking },
     ))
 }
 
@@ -1692,6 +1793,114 @@ mod tests {
                 "hunk lines must start with ' ', '+' or '-': \"x = acme_secret\""
             ),
             "hunk lines must start with ' ', '+' or '-': \"<code>\""
+        );
+    }
+
+    #[test]
+    fn quoted_text_whose_end_is_unsure_is_masked_to_where_it_may_end() {
+        let message = |tool: &str, output: &str| {
+            reported_tool_errors(&[haarness_insights::ToolError {
+                tool: tool.into(),
+                at: Utc::now(),
+                provider: "anthropic".into(),
+                model: "claude-sonnet-5-5".into(),
+                version: Some("0.1.28".into()),
+                // As insights keeps it.
+                output: output
+                    .chars()
+                    .take(haarness_insights::TOOL_ERROR_READ)
+                    .collect(),
+            }])
+            .first()
+            .map(|row| row["message"].as_str().unwrap_or_default().to_owned())
+            .unwrap_or_default()
+        };
+        // A long line of the person's file, quoted and cut before its close.
+        let line = format!(
+            "const config = {{apiKey: 'acmesecretvalue', region: 'acme-east', {}}};",
+            "x".repeat(2_100)
+        );
+        assert_eq!(
+            message(
+                "apply_patch",
+                &format!("hunk context not found: {line:?}; the file's lines differ")
+            ),
+            "hunk context not found: \"<code>"
+        );
+        assert_eq!(
+            message("edit", &format!("Could not find \"{line}\" in the file")),
+            "Could not find \"<text>"
+        );
+        // Cut where a quote of its own seemed to close it.
+        assert_eq!(
+            message(
+                "edit",
+                &format!(
+                    "old text `const a = `acme${{b}}` + secret_tail {}` is not in the file",
+                    "y".repeat(2_100)
+                )
+            ),
+            "old text `<text>"
+        );
+        // No close on its line.
+        assert_eq!(
+            message("edit", "old text \"acme secret\nwas not found"),
+            "old text \"<text> was not found"
+        );
+        assert_eq!(
+            message("skill", "There is no skill 'acme payroll"),
+            "There is no skill '<text>"
+        );
+        // Quoted text that holds its own quotes is masked whole.
+        assert_eq!(
+            message(
+                "apply_patch",
+                "patch must start with `*** Begin Patch`; the first line was ````acmesecret`"
+            ),
+            "patch must start with `*** Begin Patch`; the first line was `<code>`"
+        );
+        assert_eq!(
+            message("edit", "old text `x = `acmesecret` + 1` is not in the file"),
+            "old text `<text>` is not in the file"
+        );
+        assert_eq!(
+            message(
+                "task",
+                "task_id 1 is a \"acme \"secret\" agent\" subagent and continues as one"
+            ),
+            "task_id 1 is a \"<text>\" subagent and continues as one"
+        );
+        assert_eq!(
+            message(
+                "read",
+                "'echo 'acme secret' > x' is denied by permission rule 'Bash(echo:*)'."
+            ),
+            "'<text>'."
+        );
+        // An apostrophe in a word is no quote of its own.
+        assert_eq!(
+            message(
+                "read",
+                "'notes/Bob's plan.md' is denied by permission rule 'read:notes/**'."
+            ),
+            "'<path>' is denied by permission rule '<path>'."
+        );
+        // StructuredOutput's schema is the caller's: its values are masked.
+        assert_eq!(
+            message(
+                "StructuredOutput",
+                "structured output does not match the schema:\n- customer: expected one of [\"Acme Corp\",\"Globex\"]\n- tier: expected \"acme-gold\""
+            ),
+            "structured output does not match the schema: - customer: expected one of [\"<text>\",\"<text>\"] - tier: expected \"<text>\""
+        );
+        // Only the statistics' own masks stay as they are.
+        assert_eq!(
+            message("skill", "There is no skill '<acmecorp>' here"),
+            "There is no skill '<text>' here"
+        );
+        assert_eq!(
+            message("browser_press", "Unknown key \"acme secret\""),
+            "browser_press: Unknown key \"<key>\""
         );
     }
 
