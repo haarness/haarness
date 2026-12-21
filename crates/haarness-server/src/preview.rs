@@ -157,6 +157,25 @@ fn content(path: String, data: Vec<u8>) -> files::FileContent {
     }
 }
 
+/// Where `path` (absolute) really is: its nearest folder that exists,
+/// resolved, with the names after it that do not exist yet.
+fn real_path(path: &Path) -> PathBuf {
+    let mut existing = path;
+    let mut rest = Vec::new();
+    loop {
+        if let Ok(real) = dunce::canonicalize(existing) {
+            return rest.iter().rev().fold(real, |real, name| real.join(name));
+        }
+        match (existing.parent(), existing.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name.to_owned());
+                existing = parent;
+            }
+            _ => return path.to_path_buf(),
+        }
+    }
+}
+
 pub struct PreviewTool(pub PathBuf);
 #[async_trait]
 impl Tool for PreviewTool {
@@ -189,8 +208,12 @@ impl Tool for PreviewTool {
             // `~/site/index.html` is in the home folder, as for the other file tools.
             let requested = haarness_core::expand_home(arguments["filePath"].as_str().unwrap());
             let requested = Path::new(requested.as_ref());
-            let relative = if requested.is_absolute() { requested.strip_prefix(&folder).map_err(|_| bad("Preview must be inside the workspace"))? } else { requested };
-            let within = folder.strip_prefix(&root).map_err(|_| bad("Preview must be inside the workspace"))?;
+            let outside = || bad(format!("Preview must be inside the workspace: {} is outside {}. Write the file inside that folder, and preview it with a path relative to it", requested.display(), folder.display()));
+            // An absolute path is compared where it really is: `/tmp` is
+            // `/private/tmp` on macOS, a link may lead into the folder, and
+            // Windows names a folder in any case.
+            let relative: PathBuf = if requested.is_absolute() { real_path(requested).strip_prefix(&folder).map_err(|_| outside())?.to_path_buf() } else { requested.components().filter(|part| !matches!(part, std::path::Component::CurDir)).collect() };
+            let within = folder.strip_prefix(&root).map_err(|_| outside())?;
             let path = within.join(relative).to_string_lossy().replace('\\', "/");
             // The model may have named a file that never existed.
             let missing = |error: Failure| if error.0 == StatusCode::NOT_FOUND { bad(format!("File not found: {path}")) } else { error };
@@ -403,6 +426,58 @@ mod tests {
             refused
                 .to_string()
                 .contains("Preview must be inside the workspace"),
+            "{refused}"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A file named by an absolute path that leads into the project through
+    /// a link (`/tmp` is `/private/tmp` on macOS) is previewed, and a path
+    /// with `./` in it is named as the file panel names it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_preview_path_through_a_link_or_with_dots_is_the_file_it_leads_to() {
+        let root =
+            std::env::temp_dir().join(format!("haarness-preview-link-{}", uuid::Uuid::now_v7()));
+        fs::create_dir_all(root.join("real/site")).unwrap();
+        fs::write(root.join("real/site/index.html"), "<h1>hello</h1>").unwrap();
+        std::os::unix::fs::symlink(root.join("real"), root.join("link")).unwrap();
+        let workspace = dunce::canonicalize(root.join("real")).unwrap();
+        let context = || ToolContext {
+            execution: haarness_core::ExecutionSettings::default(),
+            thread_id: haarness_protocol::ThreadId::new(),
+            turn_id: haarness_protocol::TurnId::new(),
+            workspace: workspace.clone(),
+            authorized_external_paths: Vec::new(),
+            cancel: tokio_util::sync::CancellationToken::new(),
+            invoker: None,
+        };
+        for named in [
+            root.join("link/site/index.html")
+                .to_string_lossy()
+                .into_owned(),
+            "./site/index.html".to_owned(),
+        ] {
+            let shown = PreviewTool(workspace.clone())
+                .execute(json!({"filePath": named}), context())
+                .await
+                .unwrap_or_else(|error| panic!("{named}: {error}"));
+            assert_eq!(
+                shown.metadata["preview"]["path"], "site/index.html",
+                "{named}"
+            );
+        }
+        let refused = PreviewTool(workspace.clone())
+            .execute(
+                json!({"filePath": std::env::temp_dir().join("elsewhere.html")}),
+                context(),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refused.contains("Preview must be inside the workspace")
+                && refused.contains("Write the file inside that folder"),
             "{refused}"
         );
         fs::remove_dir_all(root).unwrap();
