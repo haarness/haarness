@@ -419,6 +419,125 @@ async fn a_failed_turn_is_sent_with_its_scrubbed_words_and_an_older_cloud_gets_t
     server.abort();
 }
 
+/// Signing in to Haarness Cloud links this install to the account at once:
+/// `haarness login` (the terminal's sign-in, and Desktop's) sends the report
+/// with the account's token instead of leaving the install anonymous until the
+/// next scheduled report, hours later.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn signing_in_links_this_install_to_the_account_at_once() {
+    let cloud = Cloud::default();
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock cloud");
+    let address = listener.local_addr().expect("mock cloud address");
+    let router = Router::new()
+        .route("/api/v1/telemetry/usage", post(ingest))
+        .route(
+            "/oauth/device_authorization",
+            post(|| async {
+                Json(json!({"device_code": "dc-1", "user_code": "ABCD-EFGH",
+                    "verification_uri_complete": "http://127.0.0.1/device?code=ABCD-EFGH",
+                    "expires_in": 60, "interval": 1}))
+            }),
+        )
+        .route(
+            "/oauth/token",
+            post(|| async {
+                Json(json!({"access_token": "access-e2e", "refresh_token": "refresh", "expires_in": 600}))
+            }),
+        )
+        .route(
+            "/api/v1/me",
+            get(|| async {
+                Json(json!({"user": {"email": "e2e@example.test"}, "accounts": [],
+                    "defaultAccountId": "a"}))
+            }),
+        )
+        .with_state(cloud.clone());
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    let directory =
+        TestDirectory(std::env::temp_dir().join(format!("haarness-usage-link-{}", Uuid::now_v7())));
+    let workspace = directory.0.join("project");
+    std::fs::create_dir_all(&workspace).expect("create workspace");
+    let (ok, text) = output({
+        let mut command = haarness(&directory.0, &workspace, address);
+        command.args(["run", "--provider", "echo", "--model", "echo-1", "hello"]);
+        command
+    })
+    .await;
+    assert!(ok, "run failed: {text}");
+    // Used before signing in: the report goes out without an account.
+    let (ok, text) = output({
+        let mut command = haarness(&directory.0, &workspace, address);
+        command.args(["telemetry", "send"]);
+        command
+    })
+    .await;
+    assert!(ok && text.contains("Sent 1 day"), "{text}");
+    assert!(
+        cloud.reports.lock().unwrap()[0]
+            .0
+            .get("authorization")
+            .is_none()
+    );
+
+    let (ok, text) = output({
+        let mut command = haarness(&directory.0, &workspace, address);
+        command.args(["login", "--json", "--no-browser", "--device"]);
+        command
+    })
+    .await;
+    assert!(ok && text.contains(r#""type":"complete""#), "{text}");
+    let reports = cloud.reports.lock().unwrap().clone();
+    assert_eq!(reports.len(), 2, "signing in sent the report again");
+    let (headers, report) = &reports[1];
+    assert_eq!(
+        headers
+            .get("authorization")
+            .and_then(|value| value.to_str().ok()),
+        Some("Bearer access-e2e"),
+        "with the account"
+    );
+    assert_eq!(
+        report["installId"], reports[0].1["installId"],
+        "the same install"
+    );
+
+    // Linked: the next scheduled check waits the usual six hours.
+    // `--data-dir` is the root: its own data folder is `data` inside it.
+    let status: Value = serde_json::from_str(
+        &std::fs::read_to_string(directory.0.join("data/data/telemetry/state.json"))
+            .expect("state"),
+    )
+    .expect("state is JSON");
+    assert_eq!(status["sentSignedIn"], true, "{status}");
+
+    // Off means off, signing in or not.
+    let (ok, text) = output({
+        let mut command = haarness(&directory.0, &workspace, address);
+        command.env("HAARNESS_TELEMETRY", "0").args([
+            "login",
+            "--json",
+            "--no-browser",
+            "--device",
+        ]);
+        command
+    })
+    .await;
+    assert!(ok, "{text}");
+    assert_eq!(cloud.reports.lock().unwrap().len(), 2);
+
+    let _ = output({
+        let mut command = haarness(&directory.0, &workspace, address);
+        command.args(["serve", "--stop"]);
+        command
+    })
+    .await;
+    server.abort();
+}
+
 fn walk(root: &Path) -> Vec<PathBuf> {
     let mut found = Vec::new();
     let mut pending = vec![root.to_path_buf()];

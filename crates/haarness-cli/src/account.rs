@@ -193,7 +193,10 @@ pub enum WorkspaceCommand {
 pub fn client() -> Result<Client> {
     Ok(Client::new(Config::from_env()?)?)
 }
-pub async fn login(args: &LoginArgs) -> Result<()> {
+/// Signs in to Haarness Cloud. `usage`: this install's data folder and global
+/// configuration folder, for the usage report that links the install to the
+/// account right away (`usage_stats::after_sign_in`).
+pub async fn login(args: &LoginArgs, usage: (&std::path::Path, &std::path::Path)) -> Result<()> {
     let client = client()?;
     let pending = client.begin_login(args.device).await?;
     if args.json {
@@ -212,6 +215,7 @@ pub async fn login(args: &LoginArgs) -> Result<()> {
         let _ = super::open_browser(&pending.url);
     }
     pending.finish().await?;
+    crate::usage_stats::after_sign_in(usage.0, usage.1).await;
     let status = client.status().await?;
     if args.json {
         println!("{}", json!({"type":"complete","account":status}));
@@ -234,7 +238,8 @@ pub async fn login(args: &LoginArgs) -> Result<()> {
     Ok(())
 }
 
-/// What `haarness login` says once the browser comes back.
+/// What `haarness login` says once the browser comes back: what pays for Cloud
+/// models now, and, when they are ready, what to run next.
 fn signed_in_line(who: &str, summary: Option<&haarness_account::billing::Summary>) -> String {
     use haarness_account::billing::{NO_PLAN, display_credits};
     if let Some(credits) = summary
@@ -243,7 +248,8 @@ fn signed_in_line(who: &str, summary: Option<&haarness_account::billing::Summary
         .filter(|credits| credits != "0")
     {
         return format!(
-            "Signed in as {who}. Haarness Cloud is ready, with {credits} free starter credits."
+            "Signed in as {who}. Haarness Cloud is ready, with {credits} free starter credits. \
+             {NEXT_STEP}"
         );
     }
     match summary.filter(|summary| summary.holds_no_credits()) {
@@ -266,9 +272,13 @@ fn signed_in_line(who: &str, summary: Option<&haarness_account::billing::Summary
             "Signed in as {who}. This account has no Haarness Cloud credits: choose a plan at {}",
             summary.billing_url
         ),
-        None => format!("Signed in as {who}. Haarness Cloud is ready."),
+        None => format!("Signed in as {who}. Haarness Cloud is ready. {NEXT_STEP}"),
     }
 }
+
+/// After signing in, `haarness` in a project opens a chat on Haarness Cloud
+/// with nothing more to set up.
+const NEXT_STEP: &str = "Run haarness in a project folder to start.";
 pub async fn account(args: &AccountArgs, paths: &super::Paths) -> Result<()> {
     let client = client()?;
     if args.watch_billing {
@@ -579,10 +589,11 @@ pub async fn rpc(client: &Client, input: Value) -> Result<Value> {
         _ => bail!("Unknown account action"),
     })
 }
-pub async fn cloud(args: &CloudArgs) -> Result<()> {
+/// `usage`: as for [`login`].
+pub async fn cloud(args: &CloudArgs, usage: (&std::path::Path, &std::path::Path)) -> Result<()> {
     let client = client()?;
     match &args.command {
-        CloudCommand::Login(args) => return login(args).await,
+        CloudCommand::Login(args) => return login(args, usage).await,
         CloudCommand::Agent { command } => {
             let value = match command {
                 AgentCommand::List { .. } => rpc(&client, json!({"action":"agents"})).await?,
@@ -890,7 +901,8 @@ mod tests {
                     "purchasedCredits": "1000.000000", "purchasedIsStarter": true, "purchasedPays": true,
                 })))
             ),
-            "Signed in as sam@example.com. Haarness Cloud is ready, with 1,000 free starter credits."
+            "Signed in as sam@example.com. Haarness Cloud is ready, with 1,000 free starter \
+             credits. Run haarness in a project folder to start."
         );
         for (trial, advice) in [
             (true, "start the free trial, add credits or choose a plan"),
@@ -921,7 +933,8 @@ mod tests {
         ] {
             assert_eq!(
                 signed_in_line("sam@example.com", ready.as_ref()),
-                "Signed in as sam@example.com. Haarness Cloud is ready."
+                "Signed in as sam@example.com. Haarness Cloud is ready. Run haarness in a project \
+                 folder to start."
             );
         }
     }

@@ -25,7 +25,12 @@ const ENDPOINT: &str = "api/v1/telemetry/usage";
 const WINDOW_DAYS: u32 = 7;
 const UPLOAD_EVERY: Duration = Duration::hours(6);
 const FIRST_CHECK_AFTER: std::time::Duration = std::time::Duration::from_secs(60);
-const CHECK_EVERY: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+/// A check only reads the state file unless a report is due (`due`), so it can
+/// be frequent: a first session's report, or the one after signing in, goes
+/// out minutes after the activity instead of at the next half hour.
+const CHECK_EVERY: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+/// How long `haarness login` waits for the report that links this install.
+const AFTER_SIGN_IN: std::time::Duration = std::time::Duration::from_secs(5);
 /// The most failed turns a day reports (its latest), the most tool error rows
 /// and versions, and how many characters of words each keeps.
 const MAX_FAILURES_PER_DAY: usize = 50;
@@ -251,6 +256,23 @@ struct State {
     last_upload_at: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_error: Option<String>,
+    /// The last report was sent while signed in to Haarness Cloud, so it
+    /// carried the account (or tried to).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    sent_signed_in: bool,
+}
+
+/// Whether a scheduled check sends a report: none was ever sent, the last one
+/// is six hours old, or the person signed in to Haarness Cloud after it, so
+/// the install is linked to their account now and not hours later.
+fn due(state: &State, now: DateTime<Utc>, signed_in: bool) -> bool {
+    state
+        .last_upload_at
+        .is_none_or(|last| now - last >= UPLOAD_EVERY || (signed_in && !state.sent_signed_in))
+}
+
+fn signed_in() -> bool {
+    haarness_account::Config::from_env().is_ok_and(|config| config.signed_in())
 }
 
 fn directory(data: &Path) -> PathBuf {
@@ -704,19 +726,16 @@ pub(crate) enum Outcome {
     Nothing,
 }
 
-/// Sends the report when usage statistics are on and the last report is old
-/// enough (`force` skips the age check).
+/// Sends the report when usage statistics are on and one is due (`due`;
+/// `force` sends anyway).
 pub(crate) async fn upload(data: &Path, config_dir: &Path, force: bool) -> Result<Outcome> {
     if !setting(config_dir).enabled {
         return Ok(Outcome::Off);
     }
     let state = read_state(data);
     let now = Utc::now();
-    if !force
-        && state
-            .last_upload_at
-            .is_some_and(|last| now - last < UPLOAD_EVERY)
-    {
+    let signed_in = signed_in();
+    if !force && !due(&state, now, signed_in) {
         return Ok(Outcome::NotDue);
     }
     fs::create_dir_all(directory(data))?;
@@ -731,8 +750,9 @@ pub(crate) async fn upload(data: &Path, config_dir: &Path, force: bool) -> Resul
     }
     let report = report(data, now)?;
     let days = report["days"].as_array().map_or(0, Vec::len);
+    // Nothing is marked sent: the first activity is reported at the next
+    // check, not six hours after an empty one.
     if days == 0 {
-        with_state(data, |state| state.last_upload_at = Some(now))?;
         return Ok(Outcome::Nothing);
     }
     let client = reqwest::Client::builder()
@@ -772,6 +792,7 @@ pub(crate) async fn upload(data: &Path, config_dir: &Path, force: bool) -> Resul
             with_state(data, |state| {
                 state.last_upload_at = Some(now);
                 state.last_error = None;
+                state.sent_signed_in = signed_in;
             })?;
             Ok(Outcome::Sent { days, linked })
         }
@@ -783,8 +804,24 @@ pub(crate) async fn upload(data: &Path, config_dir: &Path, force: bool) -> Resul
     }
 }
 
-/// Reports from a long-lived server: a minute after start, then every half
-/// hour (each attempt sends only when six hours have passed). Several servers
+/// Right after `haarness login` (the terminal's and Desktop's sign-in): the
+/// report that links this install to the account, when one is due. It waits a
+/// few seconds at most and says nothing; if it cannot go now, the server's next
+/// check sends it.
+pub(crate) async fn after_sign_in(data: &Path, config_dir: &Path) {
+    match tokio::time::timeout(AFTER_SIGN_IN, upload(data, config_dir, false)).await {
+        Ok(Ok(Outcome::Sent { days, linked })) => {
+            tracing::info!(days, linked, "usage statistics sent after sign-in");
+        }
+        Ok(Err(error)) => {
+            tracing::debug!(error = %format!("{error:#}"), "usage statistics not sent after sign-in")
+        }
+        _ => {}
+    }
+}
+
+/// Reports from a long-lived server: a minute after start, then a check every
+/// five minutes that sends only when a report is due (`due`). Several servers
 /// can run at once; the upload lock and the snapshot model keep them from
 /// sending or counting twice.
 pub(crate) fn spawn_uploader(data: PathBuf, config_dir: PathBuf) {
@@ -1264,6 +1301,47 @@ mod tests {
     fn cost_is_unknown_without_priced_usage() {
         assert_eq!(cost(0.0, 0), Value::Null);
         assert_eq!(cost(1.234_567_89, 2), json!(1.234_568));
+    }
+
+    /// A first report goes out at the first check with something to send, and
+    /// one sent before signing in to Haarness Cloud is sent again after it, so
+    /// the install is linked to the account now; otherwise every six hours.
+    #[test]
+    fn a_report_is_due_first_after_signing_in_and_every_six_hours() {
+        let now = Utc::now();
+        let sent = |hours: i64, signed_in: bool| State {
+            last_upload_at: Some(now - Duration::hours(hours)),
+            sent_signed_in: signed_in,
+            ..State::default()
+        };
+        assert!(due(&State::default(), now, false), "never sent");
+        assert!(!due(&sent(1, false), now, false));
+        assert!(due(&sent(6, false), now, false));
+        assert!(due(&sent(1, false), now, true), "signed in since");
+        assert!(!due(&sent(1, true), now, true), "sent signed in already");
+        assert!(due(&sent(7, true), now, true));
+        // Signed out since: the next report waits its turn, without the account.
+        assert!(!due(&sent(1, true), now, false));
+    }
+
+    /// A check before any activity marks nothing as sent: the first chat is
+    /// reported at the next check, not six hours after an empty one.
+    #[tokio::test]
+    async fn a_check_with_nothing_to_report_does_not_delay_the_first_report() {
+        let directory =
+            std::env::temp_dir().join(format!("haarness-usage-{}", uuid::Uuid::now_v7()));
+        let (data, config) = (directory.join("data"), directory.join("config"));
+        fs::create_dir_all(&config).unwrap();
+        let outcome = upload(&data, &config, false).await.unwrap();
+        if setting(&config).enabled {
+            assert_eq!(outcome, Outcome::Nothing);
+            assert_eq!(read_state(&data).last_upload_at, None);
+            assert!(due(&read_state(&data), Utc::now(), false));
+        } else {
+            // Turned off in this environment (HAARNESS_TELEMETRY, DO_NOT_TRACK).
+            assert_eq!(outcome, Outcome::Off);
+        }
+        let _ = fs::remove_dir_all(&directory);
     }
 
     #[test]
