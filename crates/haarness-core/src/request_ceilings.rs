@@ -122,10 +122,11 @@ pub(crate) fn shown_window(message: &str, refused: u64) -> Option<u64> {
 /// 32768 maximum context length"), xAI ("maximum prompt length is 131072"),
 /// Qwen on DashScope ("Range of input length should be [1, 129024]"),
 /// DeepInfra ("exceeds maximum input length 131071"), Gemini ("exceeds the
-/// maximum number of tokens allowed (1048576)") and Claude ("prompt is too
-/// long: 210000 tokens > 200000 maximum").
+/// maximum number of tokens allowed (1048576)"), Claude ("prompt is too
+/// long: 210000 tokens > 200000 maximum") and GitHub Copilot ("prompt token
+/// count of 105923 exceeds the limit of 64000", its limit on the prompt).
 fn named_window(message: &str) -> Option<u64> {
-    const BEFORE: [&str; 17] = [
+    const BEFORE: [&str; 18] = [
         "maximum context length is ",
         // DeepInfra: "should not exceed max_num_tokens (32768)".
         "max_num_tokens (",
@@ -145,6 +146,7 @@ fn named_window(message: &str) -> Option<u64> {
         "maximum allowed input length of ",
         "maximum number of tokens allowed (",
         " tokens > ",
+        "exceeds the limit of ",
     ];
     let lower = message.to_ascii_lowercase();
     BEFORE
@@ -451,6 +453,10 @@ mod tests {
                 32_768,
             ),
             ("prompt is too long: 34000 tokens > 32768 maximum", 32_768),
+            (
+                "HTTP 400 Bad Request: [model_max_prompt_tokens_exceeded] prompt token count of 34000 exceeds the limit of 32768",
+                32_768,
+            ),
             // DeepInfra's own servers, behind OpenRouter: the prompt length
             // is the refused request, not the window.
             (
@@ -474,6 +480,15 @@ mod tests {
         ] {
             assert_eq!(shown_window(message, 34_000), Some(window), "{message}");
         }
+        // GitHub Copilot's words, as it refused a 72,010-token prompt to GPT-4o
+        // on 2026-12-21: its limit on the prompt.
+        assert_eq!(
+            shown_window(
+                "HTTP 400 Bad Request: [model_max_prompt_tokens_exceeded] prompt token count of 72010 exceeds the limit of 64000",
+                70_000
+            ),
+            Some(64_000)
+        );
         // Words that name no window: no more than the refused request held.
         assert_eq!(
             shown_window(

@@ -1849,6 +1849,10 @@ fn is_provider_context_overflow(error: &CoreError) -> bool {
         "exceeded this model context window limit",
         "exceeds the maximum allowed input length",
         "tokens in request more than max tokens allowed",
+        // GitHub Copilot, which holds a model to a prompt below its window:
+        // "[model_max_prompt_tokens_exceeded] prompt token count of 105923
+        // exceeds the limit of 64000".
+        "model_max_prompt_tokens_exceeded",
     ]
     .iter()
     .any(|marker| message.contains(marker))
@@ -1869,6 +1873,11 @@ fn is_provider_context_overflow(error: &CoreError) -> bool {
         // length (66478.0), query length (0) should not exceed max_num_tokens
         // (32768)".
         || (message.contains("prompt length") && message.contains("should not exceed max_num_tokens"))
+        // Copilot's words without their code, as a router or an older log
+        // passes them on.
+        || message
+            .split_once("prompt token count of ")
+            .is_some_and(|(_, rest)| rest.contains(" exceeds the limit of "))
 }
 
 /// A provider that refused an image in the request (its type, bytes, size,
@@ -2401,6 +2410,24 @@ fn describe_model_refusal(
         });
     }
     let provider = &info.name;
+    // NVIDIA runs each hosted model as a function, which it calls DEGRADED
+    // once it has lost every instance: "Function id '…': DEGRADED function
+    // cannot be invoked", as a 400 that no retry or change to the request
+    // gets through. The model is back once NVIDIA starts it again.
+    if lower.contains("degraded function cannot be invoked") {
+        let such_as = match others.as_slice() {
+            [] => String::new(),
+            names => format!(", such as {}", spoken_list(names, "or")),
+        };
+        let down = format!(
+            "{name} isn't available on {provider} right now: {provider} has no server running it."
+        );
+        return Some(if advice {
+            format!("{down} Choose another model for this chat{such_as}, or try it again later.")
+        } else {
+            down
+        });
+    }
     // Google still lists an older model to every key but refuses it to
     // accounts made since it was retired ("This model models/gemini-2.5-pro
     // is no longer available to new users. Please update your code to use
@@ -26674,6 +26701,10 @@ mod tests {
             "HTTP 413 Payload Too Large: AiError: AiError: Input exceeded this model context window limit",
             "HTTP 400 Bad Request: the input length exceeds the context length",
             "HTTP 400 Bad Request: This endpoint's maximum context length is 131072 tokens. However, you requested about 140210 tokens (124210 of text input, 16000 in the output).",
+            // GitHub Copilot's limit on the prompt, with its code and as the
+            // transcript of a failed turn quoted it.
+            "HTTP 400 Bad Request: [model_max_prompt_tokens_exceeded] prompt token count of 105923 exceeds the limit of 64000",
+            "GitHub Copilot rejected the request: prompt token count of 105923 exceeds the limit of 64000",
         ] {
             assert!(overflow(message), "{message}");
         }
@@ -30247,6 +30278,11 @@ mod tests {
             "request or response body error: error reading a body from connection: stream error received: unexpected internal error encountered",
             "error decoding response body: unexpected EOF during chunk size line",
             "upstream stream became idle",
+            // A Haarness router whose provider sent nothing before its
+            // deadline: nothing reached the person, so the turn asks again
+            // (the router itself never resends a request a provider may
+            // have taken).
+            "HTTP 504 Gateway Timeout: [upstream_timeout] provider openrouter did not produce a first event before the deadline",
             // A tunnel or proxy before a server set up here.
             "HTTP 524: A timeout occurred",
             "HTTP 520 <unknown status code>: Web server is returning an unknown error",
@@ -30966,6 +31002,34 @@ mod tests {
                 true,
             ),
             None
+        );
+    }
+
+    /// NVIDIA's words for a hosted model with no instance left read as the
+    /// model being away for now, with others to choose meanwhile, not as a
+    /// refusal of the request.
+    #[test]
+    fn a_model_nvidia_has_offline_is_named_as_unavailable_for_now() {
+        let mut qwen = model_info("qwen/qwen3.5-397b-a17b", 262_144);
+        qwen.display_name = "Qwen3.5 397B".into();
+        let mut kimi = model_info("moonshotai/kimi-k3", 262_144);
+        kimi.display_name = "Kimi K3".into();
+        let catalog = haarness_protocol::ProviderInfo {
+            id: "nvidia".into(),
+            name: "NVIDIA NIM".into(),
+            authenticated: true,
+            models: vec![qwen, kimi],
+        };
+        let degraded = CoreError::Provider(
+            "HTTP 400 Bad Request: Function id '847b6e53-0133-452d-ab85-d7acf3ace723': DEGRADED function cannot be invoked".into(),
+        );
+        assert_eq!(
+            super::turn_failure_words(&degraded, Some(&catalog), "qwen/qwen3.5-397b-a17b", true),
+            "Qwen3.5 397B isn't available on NVIDIA NIM right now: NVIDIA NIM has no server running it. Choose another model for this chat, such as Kimi K3, or try it again later."
+        );
+        assert_eq!(
+            super::turn_failure_words(&degraded, Some(&catalog), "qwen/qwen3.5-397b-a17b", false),
+            "Qwen3.5 397B isn't available on NVIDIA NIM right now: NVIDIA NIM has no server running it."
         );
     }
 

@@ -223,6 +223,56 @@ impl OpenAiCompatibleProvider {
     }
 
     /// A Chat Completions request's route, as [`Self::new`] builds its address.
+    /// Whether this endpoint may serve a model on the Responses API only:
+    /// a gateway or server a person set up, or a provider that serves
+    /// OpenAI's models, but not one whose own API Haarness knows has none.
+    fn may_serve_responses_only(&self) -> bool {
+        !self.server_output_limit
+            && !matches!(
+                self.id.as_str(),
+                "ollama"
+                    | "lmstudio"
+                    | "deepseek"
+                    | "mistral"
+                    | "groq"
+                    | "zai"
+                    | "openrouter"
+                    | "github-copilot"
+            )
+    }
+
+    /// The Responses API beside this endpoint's Chat Completions.
+    fn responses_endpoint(&self) -> String {
+        let base = self
+            .endpoint
+            .strip_suffix("/chat/completions")
+            .unwrap_or(&self.endpoint);
+        format!("{}/responses", base.trim_end_matches('/'))
+    }
+
+    /// `request` on this endpoint's Responses API, with this endpoint's key
+    /// and headers (a header the request names wins).
+    async fn stream_responses(
+        &self,
+        mut request: ProviderRequest,
+        cancel: CancellationToken,
+    ) -> CoreResult<ProviderStream> {
+        for (name, value) in &self.headers.map() {
+            if let Ok(value) = value.to_str() {
+                request
+                    .parameters
+                    .headers
+                    .entry(name.to_string())
+                    .or_insert_with(|| value.to_owned());
+            }
+        }
+        let key = self.bearer_token().await?.unwrap_or_default();
+        crate::OpenAiProvider::for_endpoint(self.responses_endpoint(), key)
+            .with_http_client(self.client.clone())
+            .stream(request, cancel)
+            .await
+    }
+
     fn chat_route(&self) -> Option<crate::sse::Route<'static>> {
         self.route("/chat/completions", |base, tail| {
             format!("{}{tail}", crate::endpoint::chat_completions_base(base))
@@ -1960,7 +2010,8 @@ fn zai_always_thinks(model: &str) -> bool {
 /// and the 5.3 Flash models (FlashX and FlashX-Legal among them); every other
 /// GLM model takes text only. A later version is taken to read them too.
 fn zai_reads_images(model: &str) -> bool {
-    model.starts_with("glm-5.3-flash") || glm_version(model).is_some_and(|version| version >= (5, 4))
+    model.starts_with("glm-5.3-flash")
+        || glm_version(model).is_some_and(|version| version >= (5, 4))
 }
 
 /// GLM context windows as each model's page on docs.z.ai lists them,
@@ -1969,7 +2020,11 @@ fn zai_reads_images(model: &str) -> bool {
 /// and 4.6, 128K for 4.5 and 4.5-Air.
 fn zai_context_window(model: &str) -> Option<u64> {
     Some(match model {
-        "glm-5.4" | "glm-5.3" | "glm-5.3-flash" | "glm-5.3-flashx" | "glm-5.3-flashx-legal"
+        "glm-5.4"
+        | "glm-5.3"
+        | "glm-5.3-flash"
+        | "glm-5.3-flashx"
+        | "glm-5.3-flashx-legal"
         | "glm-5.2" => 1_000_000,
         "glm-5.1" | "glm-5" | "glm-5-turbo" | "glm-4.7" | "glm-4.6" => 200_000,
         "glm-4.5" | "glm-4.5-air" => 128_000,
@@ -2306,6 +2361,45 @@ fn join_adjacent_user_messages(messages: &mut Vec<Value>) {
     *messages = joined;
 }
 
+/// Endpoints and models (`endpoint\0model`) that answered a Chat
+/// Completions request by saying the model takes only the Responses API, for
+/// as long as this process runs.
+fn responses_only() -> &'static std::sync::Mutex<HashSet<String>> {
+    static LEARNED: std::sync::OnceLock<std::sync::Mutex<HashSet<String>>> =
+        std::sync::OnceLock::new();
+    LEARNED.get_or_init(Default::default)
+}
+
+/// Whether a refusal says the model answers only on the Responses API: a
+/// gateway's "Model gpt-6-cyber does not support chat_completions", and
+/// OpenAI's "This model is not supported in the v1/chat/completions
+/// endpoint. Use the v1/responses endpoint instead." (GPT-5.3 Codex) or "This
+/// is not a chat model and thus not supported in the v1/chat/completions
+/// endpoint" (GPT-5.5 Pro, which answers on Responses; both 2026-12-21).
+fn refuses_chat_completions(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    [
+        "does not support chat_completions",
+        "does not support chat completions",
+        "doesn't support chat completions",
+        "only supported in v1/responses",
+        "use the v1/responses endpoint",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+        || (lower.contains("not supported in") && lower.contains("v1/chat/completions"))
+}
+
+/// Whether a Responses request's refusal says the endpoint has no such API
+/// (a 404 or 405 without words about a model).
+fn no_responses_route(refusal: &str) -> bool {
+    let Some(rest) = refusal.strip_prefix("HTTP ") else {
+        return false;
+    };
+    let body = rest.split_once(": ").map_or("", |(_, body)| body);
+    (rest.starts_with("404") || rest.starts_with("405")) && missing_route(body)
+}
+
 /// Endpoints and models (`endpoint\0model`) whose chat template takes one
 /// tool call per assistant message, learned from its refusal (see
 /// [`refuses_parallel_calls`]) for as long as this process runs.
@@ -2482,6 +2576,19 @@ impl ModelProvider for OpenAiCompatibleProvider {
         request: ProviderRequest,
         cancel: CancellationToken,
     ) -> CoreResult<ProviderStream> {
+        // A model this endpoint serves only on the Responses API (see
+        // `refuses_chat_completions`) goes there; the request is kept until
+        // the endpoint answers, should it say so of another.
+        let responses_key = format!("{}\u{0}{}", self.endpoint, request.model);
+        let may_need_responses = self.may_serve_responses_only();
+        if may_need_responses
+            && responses_only()
+                .lock()
+                .is_ok_and(|learned| learned.contains(&responses_key))
+        {
+            return self.stream_responses(request, cancel).await;
+        }
+        let mut kept = may_need_responses.then(|| request.clone());
         let limits = request.parameters.limits;
         let models = self.live_models.get(&self.models);
         let selected = models.iter().find(|model| model.id == request.model);
@@ -2540,6 +2647,21 @@ impl ModelProvider for OpenAiCompatibleProvider {
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
             &model,
         );
+        let pdf_key = format!("{}\u{0}{model}", self.endpoint);
+        // A Haarness router reads each model's PDFs as that model can (and
+        // its refusals are said as they are), so it always gets them.
+        let mut pdfs = Pdfs {
+            stand_in: !self.server_output_limit
+                && takes_inline_pdf(&self.id).map_or_else(
+                    || {
+                        no_inline_pdf()
+                            .lock()
+                            .is_ok_and(|learned| learned.contains(&pdf_key))
+                    },
+                    |takes| !takes,
+                ),
+            sent: Vec::new(),
+        };
         let mut messages = vec![json!({"role":"system","content":request.system})];
         let mut tool_media = Vec::new();
         for (index, message) in request.messages.into_iter().enumerate() {
@@ -2577,6 +2699,7 @@ impl ModelProvider for OpenAiCompatibleProvider {
                     supports_images,
                     audio,
                     Unreadable::at(index, newest, model_name),
+                    &mut pdfs,
                 )?),
                 ProviderMessage::ToolCall {
                     call_id,
@@ -2692,6 +2815,7 @@ impl ModelProvider for OpenAiCompatibleProvider {
                             supports_images,
                             audio,
                             Unreadable::FromTool,
+                            &mut pdfs,
                         )?);
                     }
                 }
@@ -2923,6 +3047,34 @@ impl ModelProvider for OpenAiCompatibleProvider {
             // gateway) refuses every request once the model made two calls
             // at once: ask again with each call in a message of its own, as
             // every later request to that model will be.
+            // Newer models of OpenAI's, and gateways before them, answer only
+            // on the Responses API ("Model … does not support
+            // chat_completions"): the request goes there, as every later one
+            // for the model does.
+            if matches!(status.as_u16(), 400 | 404 | 405 | 422)
+                && refuses_chat_completions(&text)
+                && let Some(kept) = kept.take()
+            {
+                tracing::info!(provider = %self.id, model = %kept.model, "the model answers on the Responses API; sending the request there");
+                if let Ok(mut learned) = responses_only().lock() {
+                    learned.insert(responses_key.clone());
+                }
+                let named = model_name.to_owned();
+                return match self.stream_responses(kept, cancel).await {
+                    Err(CoreError::Provider(refusal)) if no_responses_route(&refusal) => {
+                        if let Ok(mut learned) = responses_only().lock() {
+                            learned.remove(&responses_key);
+                        }
+                        trace.refused(status);
+                        Err(CoreError::ProviderUnavailable(format!(
+                            "{named} answers only on the Responses API, which {} doesn't offer at {}. Choose another model for this chat.",
+                            self.name,
+                            redacted_url(&self.responses_endpoint())
+                        )))
+                    }
+                    answer => answer,
+                };
+            }
             if matches!(status.as_u16(), 400 | 422 | 500)
                 && refuses_parallel_calls(&text)
                 && one_call_per_message(&mut body)
@@ -2948,6 +3100,45 @@ impl ModelProvider for OpenAiCompatibleProvider {
                     let text = crate::sse::within(idle, response.text())
                         .await?
                         .unwrap_or_default();
+                    Err(crate::sse::status_error(
+                        status,
+                        &headers_seen,
+                        &answered,
+                        trace.route,
+                        &text,
+                    ))
+                }
+            // A server Haarness doesn't know may take no PDF as a `file`
+            // part, and then refuses every later request of the chat that
+            // carries one. Ask once more with the words that stand in for
+            // each: when that is answered, the refusal was the PDFs', and
+            // every later request to this model sends those words. One in
+            // the person's newest message is refused in words then, as for
+            // a server known to take none.
+            } else if matches!(status.as_u16(), 400 | 415 | 422)
+                && !pdfs.sent.is_empty()
+                && refuses_file_parts(&text)
+            {
+                tracing::info!(provider = %self.id, model = %body["model"], "asking again with PDFs left out");
+                let refusal = without_inline_pdfs(&mut body, &mut pdfs);
+                let builder = self
+                    .client
+                    .post(&self.endpoint)
+                    .headers(headers)
+                    .json(&body);
+                let retried = crate::sse::send(builder, limits).await?;
+                if retried.status().is_success() {
+                    if let Ok(mut learned) = no_inline_pdf().lock() {
+                        learned.insert(pdf_key);
+                    }
+                    trace = crate::RequestTrace::of(&retried).below_base(self.chat_route());
+                    match refusal {
+                        Some(refusal) => Err(refusal),
+                        None => Ok(retried),
+                    }
+                } else {
+                    // Not the PDFs: the request as it was sent is refused.
+                    trace.refused(status);
                     Err(crate::sse::status_error(
                         status,
                         &headers_seen,
@@ -3325,6 +3516,84 @@ impl ModelProvider for OpenAiCompatibleProvider {
     }
 }
 
+/// How a request carries PDFs (see [`takes_inline_pdf`]).
+#[derive(Debug, Default)]
+struct Pdfs {
+    /// Sent as the words that stand in for them (see [`Unreadable`]), not as
+    /// files.
+    stand_in: bool,
+    /// For each PDF sent as a file: a fingerprint of its data, the words
+    /// that stand in for it should the server refuse it, and for one in the
+    /// person's newest message the refusal to give once that is so.
+    sent: Vec<(u64, String, Option<CoreError>)>,
+}
+
+fn fingerprint(data: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    data.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Whether a provider reads a PDF sent in Chat Completions as a `file` part
+/// with `file_data`, as each API answered one on 2026-12-21. OpenRouter and
+/// Z.ai read it. DeepSeek takes `file_data` for images only ("file_data only
+/// accepts images; upload documents and text files through the Files API")
+/// and answers the nested shape OpenAI documents with "file must have a
+/// file_id or file_data", which failed every later turn of a chat once a
+/// tool had read a PDF; Mistral (422) and Groq (400) take no `file` part at
+/// all. `None` for any other server: PDFs are sent, and a refusal of them is
+/// learned (see [`refuses_file_parts`]).
+fn takes_inline_pdf(provider: &str) -> Option<bool> {
+    match provider {
+        "openrouter" | "zai" => Some(true),
+        "deepseek" | "mistral" | "groq" => Some(false),
+        _ => None,
+    }
+}
+
+/// Endpoints and models (`endpoint\0model`) whose server refused a PDF sent
+/// as a `file` part, for as long as this process runs.
+fn no_inline_pdf() -> &'static std::sync::Mutex<HashSet<String>> {
+    static LEARNED: std::sync::OnceLock<std::sync::Mutex<HashSet<String>>> =
+        std::sync::OnceLock::new();
+    LEARNED.get_or_init(Default::default)
+}
+
+/// Whether a server's refusal of a request that carried PDFs as `file` parts
+/// may be about them: it names a file or a message's content ("Invalid
+/// content part type: file", Groq's "'messages.0.content.1.type' : value is
+/// not one of the allowed values"), as a refusal of its length or of a
+/// setting does not.
+fn refuses_file_parts(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("file") || lower.contains("content")
+}
+
+/// Replaces each PDF `body` sends as a `file` part with the words that stand
+/// in for it (see [`Pdfs::sent`]). The refusal to give instead, when the
+/// person's newest message holds one: the model was asked about it.
+fn without_inline_pdfs(body: &mut Value, pdfs: &mut Pdfs) -> Option<CoreError> {
+    let mut refusal = None;
+    let messages = body["messages"].as_array_mut()?;
+    for part in messages
+        .iter_mut()
+        .filter_map(|message| message["content"].as_array_mut())
+        .flatten()
+        .filter(|part| part["type"] == "file")
+    {
+        let fingerprint = fingerprint(part["file"]["file_data"].as_str().unwrap_or_default());
+        let Some(at) = pdfs.sent.iter().position(|(sent, ..)| *sent == fingerprint) else {
+            continue;
+        };
+        let (_, words, refused) = pdfs.sent.swap_remove(at);
+        *part = json!({"type":"text","text":words});
+        refusal = refusal.or(refused);
+    }
+    pdfs.stand_in = true;
+    refusal
+}
+
 /// A message carrying media for Chat Completions. Images a model doesn't
 /// read, audio it doesn't take (see [`takes_audio`]) and media the protocol
 /// has no portable form for (video, audio other than MP3 or WAV) get what
@@ -3337,6 +3606,7 @@ fn openai_compatible_media_message(
     images: bool,
     audio: bool,
     place: Unreadable<'_>,
+    pdfs: &mut Pdfs,
 ) -> CoreResult<Value> {
     // A photo sent on its own has no text. Claude refuses a blank text block,
     // including through a router that passes the request on to Anthropic, so
@@ -3354,10 +3624,16 @@ fn openai_compatible_media_message(
         .filter(|_| audio);
         if item.is_image() && images {
             blocks.push(json!({"type":"image_url","image_url":{"url":item.data_url()}}));
-        } else if item.is_pdf() {
+        } else if item.is_pdf() && !pdfs.stand_in {
+            let data = item.data_url();
+            let (words, refusal) = match place.stand_in(&item) {
+                Ok(words) => (words, None),
+                Err(refusal) => (Unreadable::FromTool.stand_in(&item)?, Some(refusal)),
+            };
+            pdfs.sent.push((fingerprint(&data), words, refusal));
             blocks.push(json!({
                 "type":"file",
-                "file":{"filename":item.filename,"file_data":item.data_url()}
+                "file":{"filename":item.filename,"file_data":data}
             }));
         } else if let Some(format) = format {
             blocks.push(json!({
@@ -3506,7 +3782,7 @@ mod tests {
     use crate::auth::{Credential, CredentialStore, XaiOAuthClient, XaiOAuthConfig};
 
     use super::{
-        CompatibleInstance, CompatibleModelDefaults, ListedAudio, OpenAiCompatibleProvider,
+        CompatibleInstance, CompatibleModelDefaults, ListedAudio, OpenAiCompatibleProvider, Pdfs,
         Unreadable, append_reasoning_details, apply_lmstudio_details, apply_ollama_details,
         apply_ollama_details_chosen, deepseek_charge, deepseek_peak, discovered_model_info,
         local_model_missing, model_info, openai_compatible_media_message, push_mistral_part,
@@ -4430,6 +4706,7 @@ mod tests {
                 true,
                 false,
                 Unreadable::Refuse("fixture"),
+                &mut Pdfs::default(),
             )
             .unwrap();
             let blocks = message["content"].as_array().unwrap();
@@ -4443,6 +4720,7 @@ mod tests {
             true,
             false,
             Unreadable::Refuse("fixture"),
+            &mut Pdfs::default(),
         )
         .unwrap();
         assert_eq!(message["content"][0]["text"], "What is this?");
@@ -4461,10 +4739,49 @@ mod tests {
             false,
             true,
             Unreadable::Earlier,
+            &mut Pdfs::default(),
         )
         .unwrap();
         assert_eq!(message["content"][1]["type"], "file");
         assert_eq!(message["content"][1]["file"]["filename"], "agenda.pdf");
+        // A server that takes no PDF as a file gets the note that stands in
+        // for it, and the person's newest message is refused.
+        let mut stand_in = Pdfs {
+            stand_in: true,
+            sent: Vec::new(),
+        };
+        let pdf = ["data:application/pdf;name=agenda.pdf;base64,JVBERi0xLjQK".into()];
+        let noted = openai_compatible_media_message(
+            "user",
+            "The preceding tool result includes this binary document or media.",
+            &pdf,
+            false,
+            false,
+            Unreadable::FromTool,
+            &mut stand_in,
+        )
+        .unwrap();
+        assert_eq!(
+            noted["content"][1]["text"],
+            "[File agenda.pdf is left out, because it can't be sent to you. Don't guess what it holds.]"
+        );
+        let error = openai_compatible_media_message(
+            "user",
+            "Summarize this",
+            &pdf,
+            false,
+            false,
+            Unreadable::Refuse("DeepSeek V4.1 Flash"),
+            &mut stand_in,
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Haarness can't send agenda.pdf to DeepSeek V4.1 Flash."),
+            "{error}"
+        );
+        assert!(stand_in.sent.is_empty());
         assert_eq!(message["content"][2]["type"], "input_audio");
         assert_eq!(message["content"][2]["input_audio"]["format"], "mp3");
         // A model that takes no audio gets a note, and the newest message is
@@ -4476,6 +4793,7 @@ mod tests {
             false,
             false,
             Unreadable::FromTool,
+            &mut Pdfs::default(),
         )
         .unwrap();
         assert_eq!(
@@ -4489,6 +4807,7 @@ mod tests {
             false,
             false,
             Unreadable::Refuse("Claude Sonnet 5.5"),
+            &mut Pdfs::default(),
         )
         .unwrap_err();
         assert!(
@@ -4505,6 +4824,7 @@ mod tests {
             true,
             true,
             Unreadable::Refuse("Fixture 7B"),
+            &mut Pdfs::default(),
         )
         .unwrap_err();
         assert!(
@@ -7599,11 +7919,15 @@ mod tests {
             assert_eq!(model.context_window, Some(1_000_000), "{id}");
         }
         assert_eq!(
-            info("glm-5.4").pricing.map(|price| (price.input, price.cache_read, price.output)),
+            info("glm-5.4")
+                .pricing
+                .map(|price| (price.input, price.cache_read, price.output)),
             Some((1.4, 0.26, 4.4))
         );
         assert_eq!(
-            info("glm-5.3-flashx-legal").pricing.map(|price| (price.input, price.output)),
+            info("glm-5.3-flashx-legal")
+                .pricing
+                .map(|price| (price.input, price.output)),
             Some((0.37, 1.25))
         );
         assert_eq!(info("glm-5.4").display_name, "GLM-5.4");
@@ -8809,6 +9133,341 @@ mod tests {
                 "redirected this request to https://other.example/team/v1/chat/completions, which Haarness didn't follow, so nothing was sent there."
             ),
             "{said}"
+        );
+    }
+
+    /// A server for `id` at a new address, serving `router`.
+    async fn server_for(
+        id: &str,
+        name: &str,
+        router: Router<FixtureState>,
+    ) -> (OpenAiCompatibleProvider, FixtureState, String) {
+        let state = FixtureState::default();
+        let router = router.with_state(state.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let provider = OpenAiCompatibleProvider::new(CompatibleInstance {
+            id: id.into(),
+            name: name.into(),
+            base_url: format!("http://{address}/v1"),
+            api_key: Some("test-key".into()),
+            models: vec!["acme-1".into()],
+            discover_models: false,
+            server_output_limit: false,
+            replay_observed_reasoning: false,
+            model_defaults: CompatibleModelDefaults::default(),
+            assume_authenticated: true,
+            headers: crate::ProviderHeaders::default(),
+        });
+        (provider, state, format!("http://{address}/v1"))
+    }
+
+    async fn answered_ok(
+        State(state): State<FixtureState>,
+        Json(request): Json<Value>,
+    ) -> axum::response::Response {
+        use axum::response::IntoResponse as _;
+        let has_file = request["messages"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|message| message["content"].as_array())
+            .flatten()
+            .any(|part| part["type"] == "file");
+        state.0.lock().push(request);
+        if has_file {
+            // DeepSeek's answer to OpenAI's shape for a PDF, 2026-12-21.
+            return (
+                axum::http::StatusCode::BAD_REQUEST,
+                Json(json!({"error":{"message":".messages[3].content[1]: file must have a file_id or file_data (request_id: 1bb597bf)","type":"invalid_request_error","param":null,"code":"invalid_request_error"}})),
+            )
+                .into_response();
+        }
+        (
+            [(CONTENT_TYPE, "text/event-stream")],
+            "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+        )
+            .into_response()
+    }
+
+    const PDF: &str = "data:application/pdf;name=report.pdf;base64,JVBERi0xLjQK";
+
+    /// The refusal a request gets: before the stream, or as its first item.
+    async fn refusal_of(
+        provider: &OpenAiCompatibleProvider,
+        request: ProviderRequest,
+    ) -> CoreError {
+        match provider.stream(request, CancellationToken::new()).await {
+            Err(error) => error,
+            Ok(stream) => stream
+                .collect::<Vec<_>>()
+                .await
+                .into_iter()
+                .find_map(Result::err)
+                .expect("the request is refused"),
+        }
+    }
+
+    /// A chat in which a tool read a PDF, then asked a question.
+    fn chat_with_a_read_pdf(model: &str) -> ProviderRequest {
+        let mut request = short_request();
+        request.model = model.into();
+        request.messages = vec![
+            ProviderMessage::Text {
+                role: "user".into(),
+                content: "read the report".into(),
+            },
+            ProviderMessage::ToolCall {
+                call_id: "call_1".into(),
+                name: "read".into(),
+                arguments: json!({"path":"report.pdf"}),
+                provider_metadata: Value::Null,
+            },
+            ProviderMessage::ToolResult {
+                call_id: "call_1".into(),
+                name: "read".into(),
+                output: "PDF read successfully: report.pdf".into(),
+                attachments: vec![PDF.into()],
+                is_error: false,
+            },
+            ProviderMessage::Text {
+                role: "assistant".into(),
+                content: "Read it.".into(),
+            },
+            ProviderMessage::Text {
+                role: "user".into(),
+                content: "what next?".into(),
+            },
+        ];
+        request
+    }
+
+    fn parts_of(request: &Value) -> Vec<Value> {
+        request["messages"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|message| message["content"].as_array())
+            .flatten()
+            .cloned()
+            .collect()
+    }
+
+    const PDF_NOTE: &str = "[File report.pdf is left out, because it can't be sent to you. Don't guess what it holds.]";
+
+    /// DeepSeek takes no PDF as a file part and refused every later turn of a
+    /// chat once a tool had read one: it gets the note that stands in for
+    /// the PDF instead, on the first request.
+    #[tokio::test]
+    async fn deepseek_gets_a_note_for_a_pdf_a_tool_read() {
+        let (provider, state) = deepseek_fixture(post(answered_ok)).await;
+        let events = provider
+            .stream(
+                chat_with_a_read_pdf("deepseek-flash"),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap()
+            .collect::<Vec<_>>()
+            .await;
+        assert!(events.iter().all(Result::is_ok), "{events:?}");
+        let requests = state.0.lock();
+        assert_eq!(requests.len(), 1);
+        let parts = parts_of(&requests[0]);
+        assert!(parts.iter().all(|part| part["type"] != "file"), "{parts:?}");
+        assert!(
+            parts.iter().any(|part| part["text"] == PDF_NOTE),
+            "{parts:?}"
+        );
+    }
+
+    /// A server that refuses every request, whatever it carries.
+    async fn refuses_all(
+        State(state): State<FixtureState>,
+        Json(request): Json<Value>,
+    ) -> (axum::http::StatusCode, Json<Value>) {
+        state.0.lock().push(request);
+        (
+            axum::http::StatusCode::BAD_REQUEST,
+            Json(json!({"error":{"message":"messages: content must not be empty"}})),
+        )
+    }
+
+    /// A server Haarness doesn't know that refuses a PDF as a file part gets
+    /// the request again with notes, and every later request to the model
+    /// carries notes at once. A PDF in the person's newest message is then
+    /// refused in words.
+    #[tokio::test]
+    async fn a_server_that_refuses_pdf_files_gets_notes_from_then_on() {
+        let (provider, state, _) = server_for(
+            "acme",
+            "Acme",
+            Router::new().route("/v1/chat/completions", post(answered_ok)),
+        )
+        .await;
+        for expected in [2, 3] {
+            let events = provider
+                .stream(chat_with_a_read_pdf("acme-1"), CancellationToken::new())
+                .await
+                .unwrap()
+                .collect::<Vec<_>>()
+                .await;
+            assert!(events.iter().all(Result::is_ok), "{events:?}");
+            let requests = state.0.lock();
+            assert_eq!(requests.len(), expected);
+            let parts = parts_of(requests.last().unwrap());
+            assert!(parts.iter().all(|part| part["type"] != "file"), "{parts:?}");
+            assert!(
+                parts.iter().any(|part| part["text"] == PDF_NOTE),
+                "{parts:?}"
+            );
+        }
+        assert!(
+            parts_of(&state.0.lock()[0])
+                .iter()
+                .any(|part| part["type"] == "file"),
+            "the first request sent the PDF"
+        );
+        // Another model on the same server: its PDF is tried first, and one
+        // in the newest message is refused once the server refused it.
+        let mut asked = short_request();
+        asked.model = "acme-2".into();
+        asked.messages = vec![ProviderMessage::Media {
+            role: "user".into(),
+            content: "summarize this".into(),
+            attachments: vec![PDF.into()],
+        }];
+        let error = refusal_of(&provider, asked).await;
+        assert!(
+            error
+                .to_string()
+                .contains("Haarness can't send report.pdf to acme-2."),
+            "{error}"
+        );
+        assert_eq!(state.0.lock().len(), 5);
+        // A refusal that is not about the PDFs stands as the server said it.
+        let (provider, state, _) = server_for(
+            "acme",
+            "Acme",
+            Router::new().route("/v1/chat/completions", post(refuses_all)),
+        )
+        .await;
+        let error = refusal_of(&provider, chat_with_a_read_pdf("acme-1")).await;
+        assert!(
+            error.to_string().contains("content must not be empty"),
+            "{error}"
+        );
+        assert_eq!(state.0.lock().len(), 2);
+        // Still not learned: the next request tries the PDF again.
+        let _ = provider
+            .stream(chat_with_a_read_pdf("acme-1"), CancellationToken::new())
+            .await;
+        assert!(
+            parts_of(&state.0.lock()[2])
+                .iter()
+                .any(|part| part["type"] == "file")
+        );
+    }
+
+    async fn chat_completions_refused(
+        State(state): State<FixtureState>,
+        Json(request): Json<Value>,
+    ) -> (axum::http::StatusCode, Json<Value>) {
+        state.0.lock().push(request);
+        // A gateway's words for a model that answers only on Responses
+        // (a turn on 2026-12-17).
+        (
+            axum::http::StatusCode::BAD_REQUEST,
+            Json(
+                json!({"error":{"message":"Model gpt-6-cyber does not support chat_completions","type":"invalid_request_error"}}),
+            ),
+        )
+    }
+
+    async fn responses_answer(
+        State(state): State<FixtureState>,
+        Json(request): Json<Value>,
+    ) -> ([(axum::http::HeaderName, &'static str); 1], &'static str) {
+        state.0.lock().push(request);
+        (
+            [(CONTENT_TYPE, "text/event-stream")],
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hi from responses\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":3,\"output_tokens\":2}}}\n\n",
+        )
+    }
+
+    #[test]
+    fn refusals_of_chat_completions_for_responses_models_are_recognised() {
+        for refusal in [
+            "HTTP 400 Bad Request: Model gpt-6-cyber does not support chat_completions",
+            "HTTP 404 Not Found: This model is not supported in the v1/chat/completions endpoint. Use the v1/responses endpoint instead.",
+            "HTTP 404 Not Found: This is not a chat model and thus not supported in the v1/chat/completions endpoint. Did you mean to use v1/completions?",
+            "This model is only supported in v1/responses and not in v1/chat/completions.",
+        ] {
+            assert!(super::refuses_chat_completions(refusal), "{refusal}");
+        }
+        for other in [
+            "HTTP 404 Not Found: The model `gpt-6-cyber` does not exist or you do not have access to it.",
+            "HTTP 400 Bad Request: messages: content must not be empty",
+            "HTTP 400 Bad Request: tools are not supported",
+        ] {
+            assert!(!super::refuses_chat_completions(other), "{other}");
+        }
+    }
+
+    /// A model a server answers only on the Responses API goes there, at
+    /// once from then on.
+    #[tokio::test]
+    async fn a_model_served_only_on_responses_is_sent_there() {
+        let (provider, state, _) = server_for(
+            "acme",
+            "Acme",
+            Router::new()
+                .route("/v1/chat/completions", post(chat_completions_refused))
+                .route("/v1/responses", post(responses_answer)),
+        )
+        .await;
+        for chats in [1, 1] {
+            let mut request = short_request();
+            request.model = "gpt-6-cyber".into();
+            let events = provider
+                .stream(request, CancellationToken::new())
+                .await
+                .unwrap()
+                .collect::<Vec<_>>()
+                .await;
+            let events: Vec<_> = events.into_iter().map(Result::unwrap).collect();
+            assert_eq!(text_of(&events), "hi from responses");
+            let requests = state.0.lock();
+            let sent_chats = requests
+                .iter()
+                .filter(|body| body.get("messages").is_some())
+                .count();
+            assert_eq!(sent_chats, chats);
+            assert!(requests.last().unwrap().get("input").is_some());
+        }
+        // A server with no Responses API: said in words, and not remembered.
+        let (provider, state, base) = server_for(
+            "acme",
+            "Acme",
+            Router::new().route("/v1/chat/completions", post(chat_completions_refused)),
+        )
+        .await;
+        for _ in 0..2 {
+            let mut request = short_request();
+            request.model = "gpt-6-cyber".into();
+            let error = refusal_of(&provider, request).await;
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "gpt-6-cyber answers only on the Responses API, which Acme doesn't offer at {base}/responses. Choose another model for this chat."
+                )
+            );
+        }
+        assert_eq!(
+            state.0.lock().len(),
+            2,
+            "each request tried Chat Completions"
         );
     }
 }
