@@ -63,11 +63,9 @@ fi
 
 tmux new-window -t "$session" -n tui \
   "$run_env '$binary' --data-dir '$test_root/data' --workspace '$test_root/workspace' --trust-project attach '$base' --token '$token'"
-for _ in $(seq 1 100); do
-  pane="$(tmux capture-pane -p -t "$session":tui.0)"
-  echo "$pane" | grep -q 'Ready\|Connected' && break
-  sleep 0.05
-done
+# Keys typed before the TUI has drawn its chat are lost: wait for the chat's
+# model in its status line, however long a busy machine takes to start it.
+wait_for 'Echo 1' "The TUI did not attach to the server"
 tmux send-keys -l -t "$session":tui.0 '/terminal'
 tmux send-keys -t "$session":tui.0 Enter
 wait_for 'ctrl+] or f12 chat' "/terminal did not open the terminal"
@@ -107,12 +105,9 @@ if [ "$detached" -ne 1 ]; then
 fi
 tmux send-keys -l -t "$session":tui.0 '/terminal'
 tmux send-keys -t "$session":tui.0 Enter
-sleep 0.5
-pane="$(tmux capture-pane -p -t "$session":tui.0)"
-if ! echo "$pane" | grep -q 'TMUX_TUI_PTY'; then
-  echo "The TUI did not reconstruct PTY output after detach/reconnect" >&2
-  exit 1
-fi
+# The chat shows none of the terminal's output: only the server's replay of it
+# into the reopened terminal can bring the line back.
+wait_for 'TMUX_TUI_PTY' "The TUI did not reconstruct PTY output after detach/reconnect"
 
 # A program that turns on application cursor keys (vim, less, htop) reads the
 # arrows as ESC O A, as the xterm-256color entry says they are sent.
