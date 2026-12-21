@@ -467,15 +467,19 @@ fn reported_tool_errors(rows: &[haarness_insights::ToolError]) -> Vec<Value> {
             },
             // A patch's refusal quotes lines of the person's file or patch.
             Some(output) if row.tool == "apply_patch" => {
-                std::borrow::Cow::Owned(quoted_masked(output, "<code>"))
+                std::borrow::Cow::Owned(quoted_masked(output, "<code>", false))
             }
             Some(output) if matches!(row.tool.as_str(), "bash_output" | "bash_stop") => {
                 std::borrow::Cow::Owned(command_words(output))
             }
-            Some(output) if row.tool == "preview" => {
-                MISSING_FILE.replace_all(output, "File not found: <path>")
-            }
-            Some(output) => std::borrow::Cow::Borrowed(output),
+            Some(output) if row.tool == "preview" => std::borrow::Cow::Owned(quoted_masked(
+                &MISSING_FILE.replace_all(output, "File not found: <path>"),
+                "<text>",
+                true,
+            )),
+            // Any tool's refusal can quote a model's value, a pattern, a
+            // path or a permission rule.
+            Some(output) => std::borrow::Cow::Owned(quoted_masked(output, "<text>", true)),
         };
         let reported = reported_model(&row.provider, &row.model);
         let message = scrub::words(
@@ -523,40 +527,164 @@ fn reported_tool_errors(rows: &[haarness_insights::ToolError]) -> Vec<Value> {
         .collect()
 }
 
-/// A string as an error quotes it (`"if verified:"`, escapes included).
-static QUOTED: std::sync::LazyLock<regex::Regex> =
-    std::sync::LazyLock::new(|| regex::Regex::new(r#""(?:[^"\\]|\\.)*""#).expect("valid pattern"));
+/// What Haarness's own tool errors quote that is no one's data: patch
+/// markers, its tools' fields and fixed values (the schedule shapes, the
+/// browser's wait conditions). With the built-in tools' names, these stay
+/// quoted as they are, so the words still say what was refused.
+const FIXED_QUOTED: &[&str] = &[
+    "*** Begin Patch",
+    "*** End Patch",
+    "*** End of File",
+    "*** Add File",
+    "*** Update File",
+    "*** Delete File",
+    "*** Move to",
+    "at",
+    "command",
+    "content",
+    "cron",
+    "edits",
+    "expression",
+    "filePath",
+    "id",
+    "include",
+    "input",
+    "interval",
+    "limit",
+    "load",
+    "mode",
+    "new",
+    "offset",
+    "old",
+    "once",
+    "path",
+    "pattern",
+    "query",
+    "replaceAll",
+    "seconds",
+    "signal",
+    "text",
+    "textGone",
+    "type",
+    "until",
+    "url",
+];
 
-/// Text an error quotes in backticks (`` `the first line` ``).
-static BACKTICKED: std::sync::LazyLock<regex::Regex> =
-    std::sync::LazyLock::new(|| regex::Regex::new(r"`[^`\n]*`").expect("valid pattern"));
+/// Whether `quoted` is Haarness's own fixed wording, kept as it is: one of
+/// [`FIXED_QUOTED`] or a built-in tool's name, a mask the statistics put
+/// there (`<key>`), or punctuation alone (`' '`, `'-'`, `` `..` ``).
+fn fixed_quote(quoted: &str) -> bool {
+    !quoted.chars().any(char::is_alphanumeric)
+        || FIXED_QUOTED.contains(&quoted)
+        || BUILTIN_TOOLS.contains(&quoted)
+        || quoted
+            .strip_prefix('<')
+            .and_then(|inner| inner.strip_suffix('>'))
+            .is_some_and(|inner| !inner.is_empty() && inner.chars().all(|c| c.is_ascii_lowercase()))
+}
 
-/// Text an error quotes in single quotes (`'if verified:'`): of two
-/// characters or more, not starting or ending with a space, and not an
-/// apostrophe (`file's`), so `' '` and `'-'` stay.
-static SINGLE_QUOTED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-    regex::Regex::new(r"(^|[^\w'])'[^'\s][^'\n]*[^'\s]'($|[^\w'])").expect("valid pattern")
-});
-
-/// What Haarness's own words quote in backticks: the patch markers.
-const PATCH_MARKERS: &[&str] = &["`*** Begin Patch`", "`*** End Patch`", "`*** End of File`"];
+/// The length in bytes of the quoted text that starts at `at` in `words`,
+/// quotes included, within its line: in double quotes (escapes read), in
+/// backticks, or in single quotes that are no apostrophes (one opens after
+/// no letter and before no space; one closes after no space and before no
+/// letter, so `file's` and `' '` quote nothing).
+fn quoted_len(words: &str, at: usize) -> Option<usize> {
+    let rest = &words[at..];
+    let line = &rest[..rest.find('\n').unwrap_or(rest.len())];
+    let in_a_word = |character: char| character.is_alphanumeric() || character == '_';
+    match line.chars().next()? {
+        '"' => {
+            let mut escaped = false;
+            for (index, character) in line.char_indices().skip(1) {
+                match character {
+                    _ if escaped => escaped = false,
+                    '\\' => escaped = true,
+                    '"' => return Some(index + 1),
+                    _ => {}
+                }
+            }
+            None
+        }
+        '`' => line[1..].find('`').map(|end| end + 2),
+        '\'' => {
+            let opens = words[..at]
+                .chars()
+                .next_back()
+                .is_none_or(|before| !in_a_word(before) && before != '\'')
+                && line[1..]
+                    .chars()
+                    .next()
+                    .is_some_and(|first| !first.is_whitespace() && first != '\'');
+            if !opens {
+                return None;
+            }
+            let mut previous = '\'';
+            for (index, character) in line.char_indices().skip(1) {
+                if character == '\''
+                    && index > 1
+                    && !previous.is_whitespace()
+                    && line[index + 1..]
+                        .chars()
+                        .next()
+                        .is_none_or(|after| !in_a_word(after) && after != '\'')
+                {
+                    return Some(index + 1);
+                }
+                previous = character;
+            }
+            None
+        }
+        _ => None,
+    }
+}
 
 /// `words` with the text they quote (in double quotes, backticks or single
-/// quotes) as `mask`, Haarness's own patch markers aside.
-fn quoted_masked(words: &str, mask: &str) -> String {
-    let words = QUOTED.replace_all(words, format!("\"{mask}\"").as_str());
-    let words = BACKTICKED.replace_all(&words, |found: &regex::Captures| {
-        if PATCH_MARKERS.contains(&&found[0]) {
-            found[0].to_owned()
-        } else {
-            format!("`{mask}`")
+/// quotes: a model's value, a person's file, path, pattern or rule) masked:
+/// as `<path>` when it reads as a path and `paths` is set, else as `mask`.
+/// Haarness's own fixed wording stays ([`fixed_quote`]), and so do the
+/// values a built-in tool's schema allows, which a refusal lists after
+/// `expected one of` or `expected`.
+fn quoted_masked(words: &str, mask: &str, paths: bool) -> String {
+    let mut masked = String::with_capacity(words.len());
+    let mut at = 0;
+    while let Some(character) = words[at..].chars().next() {
+        let rest = &words[at..];
+        if let Some(listed) = rest
+            .starts_with("expected one of [")
+            .then(|| rest.find(']'))
+            .flatten()
+            .filter(|end| !rest[..*end].contains('\n'))
+        {
+            masked.push_str(&rest[..=listed]);
+            at += listed + 1;
+            continue;
         }
-    });
-    SINGLE_QUOTED
-        .replace_all(&words, |found: &regex::Captures| {
-            format!("{}'{mask}'{}", &found[1], &found[2])
-        })
-        .into_owned()
+        if let Some(allowed) = rest
+            .strip_prefix("expected ")
+            .and_then(|_| quoted_len(words, at + "expected ".len()))
+        {
+            let end = "expected ".len() + allowed;
+            masked.push_str(&rest[..end]);
+            at += end;
+            continue;
+        }
+        let Some(len) = quoted_len(words, at) else {
+            masked.push(character);
+            at += character.len_utf8();
+            continue;
+        };
+        let quoted = &rest[1..len - 1];
+        if fixed_quote(quoted) {
+            masked.push_str(&rest[..len]);
+        } else {
+            let path = paths && (quoted.contains(['/', '\\']) || quoted.starts_with('~'));
+            masked.push(character);
+            masked.push_str(if path { "<path>" } else { mask });
+            masked.push(character);
+        }
+        at += len;
+    }
+    masked
 }
 
 /// What a preview could not find, which names the person's file.
@@ -601,7 +729,7 @@ fn command_words(output: &str) -> String {
         .split(" This chat's commands are:")
         .next()
         .unwrap_or_default();
-    let first = quoted_masked(first, "<text>");
+    let first = quoted_masked(first, "<text>", true);
     let first = SIGNAL.replace_all(&first, "${1}<text>");
     COMMAND_ID
         .replace_all(&first, |found: &regex::Captures| {
@@ -630,7 +758,7 @@ static PRESSED_KEY: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new
 
 /// What of a browser tool's error is Haarness's own words: the text before
 /// ` Details:`, after which a host puts what a page, its scripts or the
-/// browser said, with a pressed key masked. What is left with a stack trace
+/// browser said, with a pressed key and quoted text masked. What is left with a stack trace
 /// is an error a script threw in the page: of one of Haarness's own (an
 /// `Error` its select, check or fill threw), the first line, which says
 /// what was wrong; `None` for a page script's.
@@ -643,11 +771,11 @@ fn browser_words(output: &str) -> Option<String> {
         }
         own = first;
     }
-    Some(
-        PRESSED_KEY
-            .replace_all(own, "Unknown key$1 \"<key>\"")
-            .into_owned(),
-    )
+    Some(quoted_masked(
+        &PRESSED_KEY.replace_all(own, "Unknown key$1 \"<key>\""),
+        "<text>",
+        true,
+    ))
 }
 
 /// The day's turns by the Haarness version that ran them, the most turns
@@ -1488,6 +1616,82 @@ mod tests {
         assert_eq!(
             message("preview", "File not found: Acme Corp/site/index 2.html").as_deref(),
             Some("File not found: <path>")
+        );
+    }
+
+    /// Every reported tool's refusal can quote a model's value, a pattern,
+    /// a path or a rule: what it quotes is masked, its own words stay.
+    #[test]
+    fn what_any_tool_s_error_quotes_is_masked_and_haarness_s_words_stay() {
+        let message = |tool: &str, output: &str| {
+            reported_tool_errors(&[haarness_insights::ToolError {
+                tool: tool.into(),
+                at: Utc::now(),
+                provider: "anthropic".into(),
+                model: "claude-sonnet-5-5".into(),
+                version: Some("0.1.28".into()),
+                output: output.into(),
+            }])
+            .first()
+            .map(|row| row["message"].as_str().unwrap_or_default().to_owned())
+            .unwrap_or_default()
+        };
+        // In double quotes.
+        assert_eq!(
+            message("grep", "regex \"acme_(token\" is not valid: unclosed group"),
+            "regex \"<text>\" is not valid: unclosed group"
+        );
+        // In single quotes, a path among them, and an apostrophe left be.
+        assert_eq!(
+            message(
+                "read",
+                "'read:notes/Acme Corp.md' is denied by permission rule 'read:notes/**'. This is configured policy, don't retry this action."
+            ),
+            "'<path>' is denied by permission rule '<path>'. This is configured policy, don't retry this action."
+        );
+        assert_eq!(
+            message("skill", "There is no skill 'acme payroll export' here"),
+            "There is no skill '<text>' here"
+        );
+        // In backticks.
+        assert_eq!(
+            message(
+                "glob",
+                "glob pattern `acme{secret` is not valid: unclosed alternative at character 5"
+            ),
+            "glob pattern `<text>` is not valid: unclosed alternative at character 5"
+        );
+        // A path in backticks, from an edit's argument error, beside a
+        // field name of Haarness's own.
+        assert_eq!(
+            message(
+                "edit",
+                "The edit tool was called with invalid arguments. `path` must name a file in the workspace: `/Users/sam/Acme Corp/plan 2.md` is outside it"
+            ),
+            "The edit tool was called with invalid arguments. `path` must name a file in the workspace: `<path>` is outside it"
+        );
+        // Haarness's fixed wording stays readable: its fields, tool names,
+        // schema values and markers, and punctuation in quotes.
+        assert_eq!(
+            message(
+                "edit",
+                "old occurs 2 times in a file; nothing was changed. Add lines around it, or set `replaceAll`, or use `apply_patch`"
+            ),
+            "old occurs 2 times in a file; nothing was changed. Add lines around it, or set `replaceAll`, or use `apply_patch`"
+        );
+        assert_eq!(
+            message(
+                "schedule",
+                "The schedule tool was called with invalid arguments.\n- when: expected one of [\"interval\",\"cron\",\"once\"]\nwhen is {\"type\":\"interval\",\"seconds\":3600} or {\"type\":\"once\",\"at\":\"2030-01-31T09:00:00+00:00\"}"
+            ),
+            "The schedule tool was called with invalid arguments. - when: expected one of [\"interval\",\"cron\",\"once\"] when is {\"type\":\"interval\",\"seconds\":3600} or {\"type\":\"once\",\"at\":\"<text>\"}"
+        );
+        assert_eq!(
+            message(
+                "apply_patch",
+                "hunk lines must start with ' ', '+' or '-': \"x = acme_secret\""
+            ),
+            "hunk lines must start with ' ', '+' or '-': \"<code>\""
         );
     }
 
