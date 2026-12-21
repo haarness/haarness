@@ -8,7 +8,8 @@ import { stopChatHome } from "./fixtures/chat-home";
 // A brand-new person's first run on Haarness Cloud, end to end: a fresh profile
 // with nothing connected, a message typed before anything can answer it, the
 // welcome's "Use Haarness Cloud", the browser sign-in, and the answer, without
-// sending the message twice.
+// sending the message twice. Then, for a new email account, the next step:
+// Start free trial lands on the web's trial entry, one press from the card step.
 //
 // Opt in with a local Cloud stack that grants new accounts starter credits and
 // sells at least one live model:
@@ -67,7 +68,10 @@ test("a new person's first message on Haarness Cloud is answered after one sign-
   const browserPage = await browser.newPage();
   try {
     await app.evaluate(({ shell }) => {
-      shell.openExternal = async () => {};
+      (globalThis as any).openedUrls = [];
+      shell.openExternal = async (url: string) => {
+        (globalThis as any).openedUrls.push(url);
+      };
     });
     const welcome = page.getByRole("dialog", { name: "Welcome to Haarness", exact: true });
     await expect(welcome).toBeVisible({ timeout: 60000 });
@@ -116,6 +120,30 @@ test("a new person's first message on Haarness Cloud is answered after one sign-
     await expect(page.getByRole("button", { name: "Stop", exact: true })).toHaveCount(0, { timeout: 120000 });
     await expect(sent).toHaveCount(1);
     await page.screenshot({ path: test.info().outputPath("first-answer.png") });
+
+    if (outbox) {
+      // A new account without a plan: Start free trial opens the web's trial
+      // entry, where the trial button is in view and has the focus, one press
+      // from the card step (not Billing, where it sits below the fold).
+      const view = await page.evaluate(() => window.haarness.account({ action: "status" }));
+      await page.getByRole("button", { name: view.user?.displayName || "Haarness account", exact: true }).click();
+      const account = page.getByRole("dialog", { name: "Haarness account", exact: true });
+      const opened = () => app.evaluate(() => (globalThis as any).openedUrls as string[]);
+      const before = (await opened()).length;
+      await account.getByTestId("start-trial").click();
+      await expect.poll(async () => (await opened()).length).toBe(before + 1);
+      const entry = new URL((await opened()).at(-1)!);
+      expect(entry.pathname).toBe("/app");
+      expect(entry.searchParams.get("trial")).toBe("start");
+      await browserPage.setViewportSize({ width: 1280, height: 860 });
+      await browserPage.goto(entry.href);
+      const trial = browserPage.getByTestId("where-trial");
+      await expect(trial).toBeFocused();
+      await expect(trial).toBeInViewport({ ratio: 1 });
+      await browserPage.screenshot({ path: test.info().outputPath("trial-entry.png") });
+      await trial.click();
+      await browserPage.waitForURL(/\/checkout\/cs_/);
+    }
   } finally {
     await browser.close();
     await app.close();

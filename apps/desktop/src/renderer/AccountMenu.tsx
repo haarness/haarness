@@ -429,7 +429,7 @@ export function AccountMenu(props: {
                     <div class="account-upsell">
                       <p>{t("Choose a plan for monthly AI credits and Cloud compute, or add credits that never expire.")}</p>
                       <Show when={s().trialAvailable}>
-                        <button class="primary" data-testid="start-trial" onClick={() => void web("billing")}>
+                        <button class="primary" data-testid="start-trial" onClick={() => void web("trial")}>
                           {t("Start free trial")}
                           <Icon name="external" size="sm" />
                         </button>

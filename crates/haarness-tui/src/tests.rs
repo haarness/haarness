@@ -26550,7 +26550,17 @@ fn a_new_cloud_account_is_told_how_to_start_before_its_first_prompt() {
         panic!("billing options");
     };
     assert_eq!(entries[0].label, "Start free trial");
-    assert_eq!(entries[0].value, "open");
+    // It opens the web's trial entry, not Billing, where the button is below
+    // the fold.
+    assert_eq!(entries[0].value, "trial");
+    assert_eq!(
+        crate::commands::trial_url("https://haarness.ai/app/billing"),
+        "https://haarness.ai/app?trial=start"
+    );
+    assert_eq!(
+        crate::commands::trial_url("https://haarness.ai/app/billing?accountId=a"),
+        "https://haarness.ai/app?trial=start&accountId=a"
+    );
     app.close_overlay();
     app.billing = billing(serde_json::json!({"trialAvailable": false}));
     app.open_billing();

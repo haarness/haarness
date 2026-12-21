@@ -5005,7 +5005,7 @@ impl App {
             );
         }
         // The trial comes first while the account can start it: it brings a
-        // plan's allowance. Billing starts it with a saved card.
+        // plan's allowance. The web's trial entry starts it with a saved card.
         if self
             .billing
             .summary
@@ -5017,7 +5017,7 @@ impl App {
                 OptionEntry {
                     label: "Start free trial".into(),
                     description: "Try Cloud models in your browser · nothing is charged".into(),
-                    value: "open".into(),
+                    value: "trial".into(),
                 },
             );
         }
@@ -5028,7 +5028,8 @@ impl App {
         });
     }
 
-    /// Open one of the account's billing pages: `open`, `topup` or `usage`.
+    /// Open one of the account's billing pages: `open`, `topup`, `usage` or
+    /// `trial` (the web's trial entry).
     fn open_billing_page(&mut self, page: &str) {
         let Some(summary) = &self.billing.summary else {
             self.notice = if let Some(error) = &self.billing.error {
@@ -5043,12 +5044,14 @@ impl App {
         let url = match page {
             "usage" => summary.usage_url.clone(),
             "topup" => format!("{}#top-up", summary.billing_url),
+            "trial" => trial_url(&summary.billing_url),
             _ => summary.billing_url.clone(),
         };
         self.notice = if crate::terminal::open_browser(&url) {
             match page {
                 "usage" => "Opened Cloud usage in your browser".into(),
                 "topup" => "Opened Cloud credits in your browser".into(),
+                "trial" => "Opened the free trial in your browser".into(),
                 _ => "Opened Cloud billing in your browser".into(),
             }
         } else {
@@ -5576,4 +5579,29 @@ pub(crate) async fn archive_untouched(
     if matches!(tokio::time::timeout(patience, archive).await, Ok(Ok(_))) {
         threads.retain(|thread| thread.id != id);
     }
+}
+
+/// The web's trial entry for the account a billing page is for: Home with the
+/// trial button in view (`/app?trial=start`), one press from the card step;
+/// Billing has that button below the fold. Keeps the page's `accountId`.
+pub(crate) fn trial_url(billing_url: &str) -> String {
+    let Ok(mut url) = url::Url::parse(billing_url) else {
+        return billing_url.to_owned();
+    };
+    let account = url
+        .query_pairs()
+        .find(|(key, _)| key == "accountId")
+        .map(|(_, value)| value.into_owned());
+    let home = url.path().strip_suffix("/billing").unwrap_or("/app").to_owned();
+    url.set_path(&home);
+    url.set_fragment(None);
+    url.set_query(None);
+    {
+        let mut query = url.query_pairs_mut();
+        query.append_pair("trial", "start");
+        if let Some(account) = account {
+            query.append_pair("accountId", &account);
+        }
+    }
+    url.to_string()
 }

@@ -581,12 +581,18 @@ pub async fn rpc(client: &Client, input: Value) -> Result<Value> {
                 Some("usage") => "app/billing/usage",
                 Some("agents") => "app/agents",
                 Some("workspaces") => "app/workspaces",
+                // `trial`: the web's trial entry, Home with the trial button in
+                // view, one press from the card step (Billing has it below the
+                // fold).
                 _ => "app",
             };
             {
                 let base = client.config.web_origin()?;
                 let mut url = base.join(&if input["page"] == "workspace-settings" { format!("app/workspaces/{}/settings", id(&input)?) } else {page.to_owned()})?;
-                if matches!(input["page"].as_str(), Some("billing" | "topup" | "usage")) {
+                if input["page"] == "trial" {
+                    url.query_pairs_mut().append_pair("trial", "start");
+                }
+                if matches!(input["page"].as_str(), Some("billing" | "topup" | "usage" | "trial")) {
                     if let Some(account) = client.config.selected_account() {
                         url.query_pairs_mut().append_pair("accountId", &account);
                     }
@@ -946,6 +952,33 @@ mod tests {
                  folder to start."
             );
         }
+    }
+
+    /// Desktop's "Start free trial" opens the web's trial entry (Home, with
+    /// the trial button in view and one press from the card step), for the
+    /// account Desktop shows, as its Billing links do.
+    #[tokio::test]
+    async fn the_trial_link_opens_the_trial_entry_for_the_account_shown() {
+        let dir = std::env::temp_dir().join(format!("haarness-trial-link-{}", uuid::Uuid::now_v7()));
+        let config = Config::new("https://cloud.example.com", dir.clone(), "haarness-cli").unwrap();
+        let client = Client::new(config.clone()).unwrap();
+        let opened = || async {
+            let value = rpc(&client, json!({"action":"web","page":"trial"})).await.unwrap();
+            let url = reqwest::Url::parse(value["url"].as_str().unwrap()).unwrap();
+            (url.path().to_owned(), url.query().map(str::to_owned))
+        };
+        assert_eq!(opened().await, ("/app".into(), Some("trial=start".into())));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("account.json"),
+            json!({"apiUrl": config.api_url, "accountId": "a"}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            opened().await,
+            ("/app".into(), Some("trial=start&accountId=a".into()))
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
