@@ -844,6 +844,118 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// Cloud's router recommends the model a new chat should start on.
+    /// Every client takes a provider's first model when nothing else
+    /// chooses, and the list sorts GPT-6.3 Astra ($8 / $40 per million
+    /// tokens) first: new accounts spent their $1 of starter credits in one
+    /// task. The recommended model comes first; the rest keep their order,
+    /// and a router that recommends nothing changes nothing.
+    #[tokio::test]
+    async fn the_model_cloud_recommends_comes_first() {
+        let recommended = Arc::new(std::sync::Mutex::new(Some("anthropic/claude-sonnet-5.5")));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let app = Router::new()
+            .route(
+                "/models",
+                get({
+                    let recommended = Arc::clone(&recommended);
+                    move || {
+                        let recommended = *recommended.lock().unwrap();
+                        async move {
+                            let data: Vec<_> = [
+                                "anthropic/claude-sonnet-5.5",
+                                "openai/gpt-6-luna",
+                                "openai/gpt-6.3-astra",
+                            ]
+                            .iter()
+                            .map(|id| {
+                                let mut entry = json!({"id": id, "object": "model"});
+                                if Some(*id) == recommended {
+                                    entry["haarness_recommended"] = json!(true);
+                                }
+                                entry
+                            })
+                            .collect();
+                            Json(json!({"object": "list", "data": data}))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/api/v1/account/router-session",
+                post({
+                    let url = url.clone();
+                    move || {
+                        let url = url.clone();
+                        async move {
+                            Json(json!({"token": "fixture-router", "routerUrl": url,
+                                "expiresAt": chrono::Utc::now() + chrono::Duration::hours(1)}))
+                        }
+                    }
+                }),
+            );
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let root = std::env::temp_dir().join(format!("haarness-cloud-pick-{}", uuid_for_test()));
+        let config = Config::new(&url, root.clone(), "fixture").unwrap();
+        haarness_account::credentials::save(
+            &config.path(),
+            &haarness_account::Credentials {
+                api_url: url.clone(),
+                access_token: "fixture".into(),
+                refresh_token: "fixture".into(),
+                access_expires_at: chrono::Utc::now() + chrono::Duration::hours(1),
+            },
+        )
+        .unwrap();
+        let provider = HaarnessCloudProvider {
+            client: Client::new(config).unwrap(),
+            grant: Arc::default(),
+            models: RwLock::new(None),
+            listed_audio: ListedAudio::default(),
+            busy_jitter: random_busy_jitter,
+            paying: Arc::default(),
+        };
+        let ids = |provider: &HaarnessCloudProvider| {
+            provider
+                .info()
+                .models
+                .into_iter()
+                .map(|model| model.id)
+                .collect::<Vec<_>>()
+        };
+        provider.refresh_models(true).await;
+        let listed = ids(&provider);
+        assert_eq!(listed[0], "anthropic/claude-sonnet-5.5", "{listed:?}");
+        assert_eq!(listed.len(), 3);
+
+        // Another model recommended moves to the front; the others keep the
+        // list's own order.
+        *recommended.lock().unwrap() = Some("openai/gpt-6-luna");
+        tokio::time::sleep(std::time::Duration::from_millis(1010)).await;
+        provider.refresh_models(true).await;
+        let moved = ids(&provider);
+        assert_eq!(moved[0], "openai/gpt-6-luna", "{moved:?}");
+        let mut rest = listed.clone();
+        rest.retain(|id| id != "openai/gpt-6-luna");
+        rest.sort_by(|a, b| crate::model_order::compare(a, b));
+        assert_eq!(moved[1..], rest[..]);
+
+        // Nothing recommended: the list's own order.
+        *recommended.lock().unwrap() = None;
+        tokio::time::sleep(std::time::Duration::from_millis(1010)).await;
+        provider.refresh_models(true).await;
+        let plain = ids(&provider);
+        assert_ne!(plain[0], "openai/gpt-6-luna", "{plain:?}");
+        let mut sorted = plain.clone();
+        sorted.sort_by(|a, b| crate::model_order::compare(a, b));
+        assert_eq!(plain, sorted);
+        server.abort();
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[test]
     fn an_exhausted_balance_reads_as_advice() {
         let raw = CoreError::Provider(
