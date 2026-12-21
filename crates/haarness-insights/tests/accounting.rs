@@ -621,7 +621,6 @@ async fn failed_turns_keep_their_kind_words_version_and_progress() {
     assert_eq!(report.total.failed, 4);
 }
 
-/// A history older than recorded versions still counts, under no version.
 /// A call the person stopped (`operation cancelled`), or one that never ran
 /// because they did, is no tool error: only a call that failed is.
 #[tokio::test]
@@ -693,6 +692,7 @@ async fn a_call_the_person_stopped_is_no_tool_error() {
     );
 }
 
+/// A history older than recorded versions still counts, under no version.
 #[tokio::test]
 async fn turns_from_before_versions_were_recorded_count_under_none() {
     let fixture = Fixture::new();
