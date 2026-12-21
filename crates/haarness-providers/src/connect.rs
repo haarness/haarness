@@ -78,7 +78,12 @@ pub fn guide(provider: &str) -> ConnectGuide {
                     "browser",
                     MethodKind::Oauth,
                     "Sign in to Haarness",
-                    "Free credits for new accounts · no API key needed",
+                    // Another Cloud service may give new accounts nothing.
+                    if haarness_account::Config::from_env().is_ok_and(|config| config.official()) {
+                        "Free credits for new accounts · no API key needed"
+                    } else {
+                        "Cloud models on your Haarness plan · no API key needed"
+                    },
                 ),
                 method(
                     "device",

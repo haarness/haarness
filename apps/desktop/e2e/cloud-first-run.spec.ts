@@ -72,8 +72,9 @@ test("a new person's first message on Haarness Cloud is answered after one sign-
     const welcome = page.getByRole("dialog", { name: "Welcome to Haarness", exact: true });
     await expect(welcome).toBeVisible({ timeout: 60000 });
     const cloud = welcome.getByRole("button", { name: /Use Haarness Cloud/ });
-    // The way in says what a new account gets.
-    await expect(cloud).toContainText("New accounts come with free credits.");
+    // The way in says what it gives. Free credits are named for the official
+    // Cloud only (src/renderer/AccountMenu.tsx); this stack is another one.
+    await expect(cloud).toContainText("Top models with one Haarness account. No API keys to manage.");
     await page.screenshot({ path: test.info().outputPath("welcome.png") });
 
     // The message comes first; the welcome comes back to say what can answer it.

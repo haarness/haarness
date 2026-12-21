@@ -22955,7 +22955,8 @@ async fn haarness_cloud_signed_in_at_first_run_goes_straight_to_the_chat() {
         id: id.into(),
         name: name.into(),
         authenticated,
-        models: ["first-model", "second-model"]
+        // Listed first, not first by name: the catalog's own order decides.
+        models: ["recommended-model", "another-model"]
             .into_iter()
             .map(|model| haarness_protocol::ModelInfo {
                 id: model.into(),
@@ -22994,7 +22995,7 @@ async fn haarness_cloud_signed_in_at_first_run_goes_straight_to_the_chat() {
         ];
         let mut updated = thread.clone();
         updated.provider = connected.into();
-        updated.model = "first-model".into();
+        updated.model = "recommended-model".into();
         let (address, server) = side_chat_server(vec![
             Some(serde_json::to_string(&catalog).unwrap()),
             Some(serde_json::to_string(&updated).unwrap()),
@@ -23009,12 +23010,12 @@ async fn haarness_cloud_signed_in_at_first_run_goes_straight_to_the_chat() {
             "{requests:?}"
         );
         assert!(
-            requests[1].contains("\"model\":\"first-model\""),
+            requests[1].contains("\"model\":\"recommended-model\""),
             "{requests:?}"
         );
         assert_eq!(
             (app.thread.provider.as_str(), app.thread.model.as_str()),
-            (connected, "first-model")
+            (connected, "recommended-model")
         );
         assert!(!app.connect.onboarding);
         if picker {

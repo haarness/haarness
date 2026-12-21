@@ -5,7 +5,7 @@ import { cancelled as requestCancelled } from "./error-text";
 import { Select } from "./Select";
 import { Shimmer } from "./Shimmer";
 import { language, t, errorLine } from "./i18n";
-import { setAccountKnown, setSignedIn } from "./computers";
+import { accountKnown, setAccountKnown, setSignedIn } from "./computers";
 import "./account.css";
 import {
   credits,
@@ -25,6 +25,8 @@ type Account = {
   accounts?: { id: string; name: string }[];
   selectedAccountId?: string;
   selectedRouterId?: string;
+  /** The official Haarness Cloud, whose new accounts start with free credits. */
+  officialCloud?: boolean;
 };
 type CloudWorkspace = {
   id: string;
@@ -268,7 +270,15 @@ export function AccountMenu(props: {
           </span>
           <span class="account-connect-text">
             <strong>{t("Use Haarness Cloud")}</strong>
-            <small>{t("Top models with one Haarness account. New accounts come with free credits.")}</small>
+            {/* Free credits are named for the official Cloud only: another Cloud service may give new
+                accounts none. Said once the account status is in, so the line never changes under the reader. */}
+            <Show when={accountKnown()}>
+              <small>
+                {account().officialCloud
+                  ? t("Top models with one Haarness account. New accounts come with free credits.")
+                  : t("Top models with one Haarness account. No API keys to manage.")}
+              </small>
+            </Show>
           </span>
           <Icon name="chevron" size="sm" />
         </Show>
