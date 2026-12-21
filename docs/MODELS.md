@@ -121,6 +121,31 @@ but never a provider's page: confirming a price is a person's job. Fix or add th
 entry in haarness-cloud from the provider's page with today's `checked` date,
 then `--sync` copies the table here.
 
+## Provider fixes and new models: 2026-12-21
+
+Failed turns from the week of 2026-12-14, and each provider's API checked against what Haarness
+assumes. The facts below were probed against the live APIs on 2026-12-21.
+
+| Provider | Change |
+| --- | --- |
+| GitHub Copilot | Copilot refuses a prompt over a model's `max_prompt_tokens` ("prompt token count of 105923 exceeds the limit of 64000", code `model_max_prompt_tokens_exceeded`), which is less than the context window its catalog lists: 64,000 of 128,000 for GPT-4o and GPT-4.1. Haarness took the listed window, so a long chat never compacted in time and the refusal failed the turn. A model's window is now its prompt limit plus its output limit, at most the listed window, and the refusal is read as a full context whose named limit the chat learns before it compacts and sends again. |
+| DeepSeek, Mistral, Groq | A PDF a tool read was sent to every compatible API as a `file` part. DeepSeek answers "file must have a file_id or file_data" (its `file_data` takes images only), Mistral a 422 and Groq a 400, so once a tool read a PDF every later turn of the chat failed. These three now get a note in its place, and a PDF in the person's newest message is refused in words. OpenRouter and Z.ai read PDFs and keep getting them. Any other server that refuses a request carrying PDFs is asked once more with notes; when that is answered, the model gets notes from then on. |
+| Custom endpoints | A model a gateway serves only on the Responses API ("Model … does not support chat_completions"; OpenAI says "not supported in the v1/chat/completions endpoint" for GPT-5.3 Codex and GPT-5.5 Pro) now goes to the endpoint's `/responses`, at once for the rest of the session. An endpoint without the Responses API says so in words. |
+| OpenAI (ChatGPT sign-in) | A 403 without OpenAI's own words (a Cloudflare check page, or an empty body) read "HTTP 403 Forbidden". A check page now says the network protection turned the request away and what to try; an empty refusal says to check the account at chatgpt.com and connect again. A refusal with OpenAI's words keeps them. Sign-in renewal was not the cause: Haarness renews before a token expires and after a 401, never after a 403. |
+| NVIDIA NIM | "DEGRADED function cannot be invoked" (the function behind the model has lost every instance) read as a refused request. It now says the model isn't available on NVIDIA NIM right now and names another one, and counts as an unavailable model. |
+| Gemini | Gemini Helium (`gemini-helium`, released 2026-12-18; `gemini-4-helium` answers as the same model) is new: $1.50/$7.50, cached input $0.075, a free tier, 1,048,576 tokens in and 65,536 out, and every level from `minimal` to `xhigh`. Named without a version, it was sent a thinking budget and offered no `xhigh`; a Gemini named after an element is now read as Gemini 4. It is priced under both names and joins the fallback list and the live candidates. Vertex doesn't serve it yet (404). |
+| Gemini, retired | New projects can't call Gemini 4 Argon since 2026-12-15 (Carbon answers older projects' requests for it), and Gemini 2.5 Pro and Flash answer new users with a 404 since 2026-12-01. They leave the fallback list; a key's own list still shows what Google lists for it. Vertex still serves Argon, so its fallback keeps it. |
+| Gemini prices | Confirmed on Google's page: 3.8 Flash and 3.6 Flash cost $1.50/$7.50, cached input $0.15, from 2027-01-01, as scheduled. Cache writes on every Gemini 4 model cost 1.25 times input from 2027-01-12, now scheduled for Neon, Hydrogen, Helium, Carbon and Argon; Carbon's December price is folded into its rates. |
+| xAI | Grok Build 0.1, retired 2026-11-19, left the fallback list. |
+| Mistral | Mistral 5 Flash and Nano (public preview 2026-12-17, also as `mistral-5-0-flash` and `mistral-5-0-nano`) take `low`, `high` and `max` only, and were listed without levels. |
+| Haarness Router | Two of 2,351 Cloud requests (Mistral 5 Flash through OpenRouter, 2026-12-18) waited out the 120-second first-event deadline. The router doesn't resend a request a provider may already have taken, and Cloud sends each model to one provider, so there is no other to try; Haarness asks again after the router's 504, as a client test now pins. |
+
+Unchanged on purpose: OpenAI still serves GPT-4.1, GPT-4o, GPT-5.3 Codex and GPT-5.4 Nano, which it has
+deprecated, so they stay listed. Mistral retires Codestral 2508 on 2026-12-31 and Medium 3.5 on
+2027-04-30; neither is a default, and Medium 3.5 stays in the fallback until then. DeepSeek's `deepseek-flash`
+serves V4.1 Flash 1214 since 2026-12-14 at the same prices. A Copilot plan billed by tokens lists only models
+it hides from its picker (`model_picker_enabled: false`), so Haarness offers it none; GPT-4o still answers it.
+
 ## New models: 2026-12-13
 
 New since the last update: GPT-6.3 Astra, and Z.ai's GLM-5.4 and GLM-5.3-FlashX-Legal. Anthropic,

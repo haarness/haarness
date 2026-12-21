@@ -238,6 +238,9 @@ const CATALOG: &[(&str, &[CatalogEntry])] = &[
             // Listed by the Models API on 2026-11-19.
             entry("gemini-4-neon", 1_048_576, 65_536, None),
             entry("gemini-4-hydrogen", 1_048_576, 65_536, None),
+            // Listed by the Models API on 2026-12-21, under both names.
+            entry("gemini-helium", 1_048_576, 65_536, None),
+            entry("gemini-4-helium", 1_048_576, 65_536, None),
             entry("gemini-4-carbon", 1_048_576, 32_768, None),
             // Probed 2026-10-15: the Models API lists 32,768 output tokens.
             entry("gemini-4-argon", 1_048_576, 32_768, None),
@@ -737,13 +740,30 @@ mod tests {
         assert!((november.output - 10.0).abs() < f64::EPSILON);
         assert!((november.cache_read - 0.1).abs() < f64::EPSILON);
         assert!((november.cache_write - 2.0).abs() < f64::EPSILON);
-        for date in ["2026-12-01", "2027-06-30"] {
+        for (date, cache_write) in [
+            ("2026-12-01", 4.0),
+            ("2027-01-11", 4.0),
+            // Gemini 4's cache writes cost a quarter more than input from
+            // 2027-01-12.
+            ("2027-01-12", 5.0),
+            ("2027-06-30", 5.0),
+        ] {
             let december = argon(date);
             assert!((december.input - 4.0).abs() < f64::EPSILON, "{date}");
             assert!((december.output - 20.0).abs() < f64::EPSILON, "{date}");
             assert!((december.cache_read - 0.2).abs() < f64::EPSILON, "{date}");
-            assert!((december.cache_write - 4.0).abs() < f64::EPSILON, "{date}");
+            assert!(
+                (december.cache_write - cache_write).abs() < f64::EPSILON,
+                "{date}"
+            );
             assert!(december.long_context.is_none(), "{date}");
+        }
+        // Gemini Helium is priced under both of its names.
+        for model in ["gemini-helium", "gemini-4-helium"] {
+            let helium = pricing_on("gemini", model, day("2026-12-21")).unwrap();
+            assert!((helium.input - 1.5).abs() < f64::EPSILON, "{model}");
+            assert!((helium.output - 7.5).abs() < f64::EPSILON, "{model}");
+            assert!((helium.cache_read - 0.075).abs() < f64::EPSILON, "{model}");
         }
         // Routed ids and aliases follow the same schedule.
         let routed = pricing_on("router", "google/gemini-4-argon", day("2026-12-01")).unwrap();

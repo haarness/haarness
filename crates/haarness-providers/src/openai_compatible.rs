@@ -2069,6 +2069,12 @@ fn known_reasoning_efforts(provider: &str, model: &str) -> Vec<&'static str> {
         // Large 4 refuses "none" and takes three levels; Medium 3.5 and
         // Small refuse "low" and "medium".
         ("mistral", "mistral-large-4-0" | "mistral-large-4") => vec!["low", "medium", "high"],
+        // Mistral 5 Flash and Nano refuse "none" and "medium" and name these
+        // three (probed 2026-12-21).
+        (
+            "mistral",
+            "mistral-5-flash" | "mistral-5-0-flash" | "mistral-5-nano" | "mistral-5-0-nano",
+        ) => vec!["low", "high", "max"],
         (
             "mistral",
             "mistral-medium-3-5"
@@ -4530,6 +4536,16 @@ mod tests {
         assert_eq!(models[0].context_window, Some(32_768));
         assert!(models[0].images);
         assert!(models[0].tools);
+        // Mistral 5's levels, which its list doesn't name.
+        let flash = discovered_model_info(
+            "mistral",
+            &json!({"id": "mistral-5-flash", "archived": false, "max_context_length": 1_048_576,
+                "capabilities": {"completion_chat": true, "function_calling": true, "reasoning": true, "vision": true}}),
+            CompatibleModelDefaults::default(),
+        )
+        .unwrap();
+        assert_eq!(flash.reasoning_efforts, ["low", "high", "max"]);
+        assert!(flash.reasoning);
     }
 
     #[test]

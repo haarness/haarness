@@ -15,6 +15,8 @@ into evidence; a supplied store may refresh OAuth credentials normally.
   coding     fix a failing unit test (bash, read or grep, edit or apply_patch, bash again), then add a
              function and its test in a follow-up turn; the harness runs the tests itself after each turn
   long       find a marker near the end of a message of about 30,000 tokens
+  pdf        read a PDF and a text file with the read tool, then answer a later turn: a provider that takes no
+             PDF must still answer every turn of a chat that holds one
 
 A model written as `provider/model>provider2/model2` switches the chat to the second model between the
 coding scenario's two turns, as the model picker does. --config appends a file's TOML to the private
@@ -43,11 +45,11 @@ import e2e_env  # noqa: F401 (usage statistics stay off for every Haarness this 
 
 CANDIDATES = {
     'openai': ['gpt-6.3-astra', 'gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.1-terra', 'gpt-6.1-sol', 'gpt-6-astra', 'gpt-6-sol', 'gpt-6-luna', 'gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.6-luna', 'gpt-5.5', 'gpt-5.4-mini', 'gpt-4.1'],
-    'anthropic': ['claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5', 'claude-fable-5-2', 'claude-fable-5-1', 'claude-opus-5', 'claude-sonnet-5', 'claude-fable-5', 'claude-opus-4-8', 'claude-opus-4-7', 'claude-opus-4-6', 'claude-sonnet-4-6', 'claude-haiku-4-5', 'claude-sonnet-4-5-20250929', 'claude-opus-4-5-20251101'],
-    'gemini': ['gemini-4-hydrogen', 'gemini-4-carbon', 'gemini-4-neon', 'gemini-4-argon', 'gemini-3.8-flash', 'gemini-3.7-flash', 'gemini-3.6-flash', 'gemini-3.5-flash', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-3.1-pro-preview', 'gemini-3-flash-preview'],
+    'anthropic': ['claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5', 'claude-fable-5-2', 'claude-fable-5-1', 'claude-opus-5', 'claude-sonnet-5', 'claude-fable-5', 'claude-opus-4-8', 'claude-opus-4-7', 'claude-opus-4-6', 'claude-sonnet-4-6', 'claude-haiku-4-5', 'claude-opus-4-5-20251101'],
+    'gemini': ['gemini-4-hydrogen', 'gemini-helium', 'gemini-4-carbon', 'gemini-4-neon', 'gemini-3.8-flash', 'gemini-3.7-flash', 'gemini-3.6-flash', 'gemini-3.5-flash', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-3.1-pro-preview', 'gemini-3-flash-preview'],
     'xai': ['grok-4.7', 'grok-4.3'],
     'deepseek': ['deepseek-flash', 'deepseek-v4-pro'],
-    'mistral': ['mistral-large-4-0', 'mistral-medium-3-5', 'mistral-small-latest', 'mistral-large-latest'],
+    'mistral': ['mistral-large-4-0', 'mistral-5-flash', 'mistral-medium-3-5', 'mistral-small-latest', 'mistral-large-latest'],
     'groq': ['openai/gpt-oss-120b', 'openai/gpt-oss-20b'],
     'zai': ['glm-5.4', 'glm-5.3', 'glm-5.3-flashx-legal'],
 }
@@ -60,7 +62,7 @@ def main():
     parser.add_argument('--models', help='Comma-separated provider/model pairs; absent models fail')
     parser.add_argument('--workers', type=int, default=2)
     parser.add_argument('--timeout', type=int, default=180)
-    parser.add_argument('--scenarios', default='tools', help='Comma-separated: tools,reasoning,image,schema,cost,fallback,coding,long')
+    parser.add_argument('--scenarios', default='tools', help='Comma-separated: tools,reasoning,image,schema,cost,fallback,coding,long,pdf')
     parser.add_argument('--config', type=pathlib.Path, help='TOML appended to the workspace configuration')
     parser.add_argument('--global-config', type=pathlib.Path, help='TOML for the private profile\'s global configuration (a project cannot move a provider\'s base_url)')
     args = parser.parse_args()
@@ -293,6 +295,36 @@ def main():
             turn(text, marker)
             report['long_chars'] = len(text)
 
+        def pdf(text):
+            stream = ('BT /F1 18 Tf 20 70 Td ('+text+') Tj ET').encode()
+            objects = [
+                b'<< /Type /Catalog /Pages 2 0 R >>',
+                b'<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+                b'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 144] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>',
+                b'<< /Length '+str(len(stream)).encode()+b' >>\nstream\n'+stream+b'\nendstream',
+                b'<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
+            ]
+            document, offsets = b'%PDF-1.4\n', []
+            for number, body in enumerate(objects, 1):
+                offsets.append(len(document))
+                document += str(number).encode()+b' 0 obj\n'+body+b'\nendobj\n'
+            xref = len(document)
+            document += b'xref\n0 '+str(len(objects)+1).encode()+b'\n0000000000 65535 f \n'+b''.join(b'%010d 00000 n \n' % offset for offset in offsets)
+            return document+b'trailer\n<< /Size '+str(len(objects)+1).encode()+b' /Root 1 0 R >>\nstartxref\n'+str(xref).encode()+b'\n%%EOF\n'
+
+        def run_pdf(directory, turn, report):
+            document = directory/'report.pdf'
+            document.write_bytes(pdf('Quarterly report: sales rose.'))
+            marker = 'pdf-'+secrets.token_hex(8)
+            notes = directory/'notes.txt'
+            notes.write_text(marker+'\n')
+            turn('Use the read tool to read '+str(document.relative_to(workspace))+', then '+str(notes.relative_to(workspace))+'. Reply with only the marker in the second file.', marker)
+            later_marker = 'later-'+secrets.token_hex(8)
+            later = directory/'later.txt'
+            later.write_text(later_marker+'\n')
+            turn('Now read '+str(later.relative_to(workspace))+' with the read tool and reply with only its marker.', later_marker)
+            report['pdf'] = 'answered two turns after reading a PDF'
+
         def check_cost(thread, report):
             usage = api('/v1/threads/'+thread['id']+'/usage')
             report.update(input_tokens=usage['inputTokens'], output_tokens=usage['outputTokens'], cache_read_tokens=usage['cacheReadTokens'], cache_write_tokens=usage['cacheWriteTokens'], cost_usd=usage['costUsd'])
@@ -364,6 +396,9 @@ def main():
                 if 'long' in scenarios:
                     run_long(turn, report)
                     done.append('long')
+                if 'pdf' in scenarios:
+                    run_pdf(directory, turn, report)
+                    done.append('pdf')
                 if 'image' in scenarios:
                     run_image(thread, effort, report)
                     done.append('image')
