@@ -379,6 +379,22 @@ pub trait ThreadRepository: Send + Sync {
         status: TurnStatus,
         error: Option<String>,
     ) -> CoreResult<Turn>;
+    /// [`Self::set_turn_status`] for a turn that has not ended (queued or
+    /// running); one that has keeps the status it ended with, which is
+    /// returned. A stop that comes as a turn completes does not make it
+    /// interrupted.
+    async fn set_unfinished_turn_status(
+        &self,
+        id: TurnId,
+        status: TurnStatus,
+        error: Option<String>,
+    ) -> CoreResult<Turn> {
+        let turn = self.get_turn(id).await?;
+        if !matches!(turn.status, TurnStatus::Queued | TurnStatus::Running) {
+            return Ok(turn);
+        }
+        self.set_turn_status(id, status, error).await
+    }
     /// Append a compaction boundary only when the current visible tail still
     /// equals `expected_tail`. `None` means the caller observed an empty
     /// transcript. The comparison and append must be one storage transaction.

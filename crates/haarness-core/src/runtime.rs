@@ -6455,7 +6455,7 @@ impl AgentRuntime {
             }
             if let Err(error) = self
                 .repository
-                .set_turn_status(active.id, TurnStatus::Interrupted, None)
+                .set_unfinished_turn_status(active.id, TurnStatus::Interrupted, None)
                 .await
                 && !matches!(error, CoreError::NotFound(_))
             {
@@ -9698,8 +9698,9 @@ impl AgentRuntime {
                 );
             }
         }
+        // A turn that ended before the stop came keeps how it ended.
         self.repository
-            .set_turn_status(turn_id, TurnStatus::Interrupted, None)
+            .set_unfinished_turn_status(turn_id, TurnStatus::Interrupted, None)
             .await
     }
 
@@ -9845,7 +9846,7 @@ impl AgentRuntime {
             }
             if let Ok(turn) = self
                 .repository
-                .set_turn_status(active_turn.id, TurnStatus::Interrupted, Some(message))
+                .set_unfinished_turn_status(active_turn.id, TurnStatus::Interrupted, Some(message))
                 .await
             {
                 let background = background_owed(
