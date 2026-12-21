@@ -24,6 +24,7 @@ use std::{
 use tokio::io::AsyncWriteExt;
 
 mod text;
+mod tolerant;
 
 /// Composition-root port for user-managed skills, plugins, MCP servers, and
 /// agent profiles. The server owns provider-facing schemas while the CLI
@@ -4186,6 +4187,7 @@ impl Tool for BuiltinTool {
                 }
                 let (spelled_before, spelled_after) = text::crlf_edit(&text, before, after);
                 let count = text.matches(spelled_before.as_ref()).count();
+                let mut read_as = None;
                 let updated = match count {
                     1 => text.replacen(spelled_before.as_ref(), spelled_after.as_ref(), 1),
                     // A file of mixed line ends, which no one spelling of old meets.
@@ -4195,23 +4197,35 @@ impl Tool for BuiltinTool {
                             updated.replace_range(range.clone(), replacement);
                             updated
                         }
+                        [] => {
+                            let (updated, reading) =
+                                tolerant_edit(&text, before, after, false, requested_path, None)?;
+                            read_as = Some(reading);
+                            updated
+                        }
                         found => {
                             return Err(CoreError::Tool(not_one_match(
                                 requested_path,
                                 found.len(),
                                 None,
+                                None,
                             )));
                         }
                     },
                     count => {
-                        return Err(CoreError::Tool(not_one_match(requested_path, count, None)));
+                        return Err(CoreError::Tool(not_one_match(
+                            requested_path,
+                            count,
+                            None,
+                            None,
+                        )));
                     }
                 };
                 text::write_regular(&path, spelling.encode(&updated))
                     .await
                     .map_err(|error| io_error(requested_path, &path, &error))?;
                 Ok(output_with_diffs(
-                    format!("updated {}", path.display()),
+                    format!("updated {}{}", path.display(), read_as_note(read_as)),
                     vec![text_file_diff(
                         requested_path,
                         FileDiffStatus::Modified,
@@ -4234,6 +4248,7 @@ impl Tool for BuiltinTool {
                 let (original, spelling) =
                     text::read_text_file(&path, requested_path, "multiedit").await?;
                 let mut updated = original.clone();
+                let mut read_as = None;
                 for (index, edit) in edits.iter().enumerate() {
                     let before = without_bom(string(edit, "old")?);
                     let after = without_bom(string(edit, "new")?);
@@ -4258,11 +4273,25 @@ impl Tool for BuiltinTool {
                         Vec::new()
                     };
                     let found = if count == 0 { mixed.len() } else { count };
-                    if found == 0 || (!replace_all && found != 1) {
+                    if found == 0 {
+                        let (respelled, reading) = tolerant_edit(
+                            &updated,
+                            before,
+                            after,
+                            replace_all,
+                            requested_path,
+                            Some(index + 1),
+                        )?;
+                        updated = respelled;
+                        read_as = read_as.or(Some(reading));
+                        continue;
+                    }
+                    if !replace_all && found != 1 {
                         return Err(CoreError::Tool(not_one_match(
                             requested_path,
                             found,
                             Some(index + 1),
+                            None,
                         )));
                     }
                     updated = if !mixed.is_empty() {
@@ -4281,7 +4310,12 @@ impl Tool for BuiltinTool {
                     .await
                     .map_err(|error| io_error(requested_path, &path, &error))?;
                 Ok(output_with_diffs(
-                    format!("applied {} edits to {}", edits.len(), path.display()),
+                    format!(
+                        "applied {} edits to {}{}",
+                        edits.len(),
+                        path.display(),
+                        read_as_note(read_as)
+                    ),
                     vec![text_file_diff(
                         requested_path,
                         FileDiffStatus::Modified,
@@ -5081,11 +5115,64 @@ fn without_bom(text: &str) -> &str {
     text.strip_prefix('\u{feff}').unwrap_or(text)
 }
 
+/// `old` replaced by `new` in `text` where it is not as written, at the
+/// one place a tolerant reading finds it (every place with `replace_all`),
+/// and the reading; refused with [`not_one_match`]'s words otherwise.
+fn tolerant_edit(
+    text: &str,
+    old: &str,
+    new: &str,
+    replace_all: bool,
+    named: &str,
+    number: Option<usize>,
+) -> CoreResult<(String, tolerant::Reading)> {
+    let Some(found) = tolerant::find(text, old, new) else {
+        return Err(CoreError::Tool(not_one_match(named, 0, number, None)));
+    };
+    if !replace_all && found.places.len() != 1 {
+        return Err(CoreError::Tool(not_one_match(
+            named,
+            found.places.len(),
+            number,
+            Some(found.reading),
+        )));
+    }
+    let mut updated = text.to_owned();
+    for (range, replacement) in found.places.iter().rev() {
+        updated.replace_range(range.clone(), replacement);
+    }
+    Ok((updated, found.reading))
+}
+
+/// What a result adds when an `old` was found only by a tolerant reading,
+/// so the model knows the file differs from what it quoted.
+fn read_as_note(reading: Option<tolerant::Reading>) -> String {
+    reading.map_or_else(String::new, |reading| {
+        format!(
+            " (old was not in the file as written; it was found {})",
+            reading.words()
+        )
+    })
+}
+
 /// Why an `edit` (or edit `number` of a `multiedit`) of `named` changed
 /// nothing: `old` is found `count` times, not once, and how to retry.
-fn not_one_match(named: &str, count: usize, number: Option<usize>) -> String {
+/// `read_as`: old was not there as written, and that reading found it
+/// `count` times.
+fn not_one_match(
+    named: &str,
+    count: usize,
+    number: Option<usize>,
+    read_as: Option<tolerant::Reading>,
+) -> String {
     let which = number.map_or_else(|| "old".to_owned(), |number| format!("edit {number}'s old"));
     let unchanged = "nothing was changed";
+    if let Some(reading) = read_as {
+        return format!(
+            "{which} is not in {named} as written, and {} it occurs {count} times; {unchanged}. Read the file again and copy the text of the one place to change exactly, with enough lines around it to name one",
+            reading.words()
+        );
+    }
     if count == 0 {
         format!(
             "{which} was not found in {named}; {unchanged}. Read the file again and copy the text exactly as it is now, with its indentation and line breaks"
