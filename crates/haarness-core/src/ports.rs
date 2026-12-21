@@ -958,6 +958,15 @@ pub trait Tool: Send + Sync {
         definition.input_schema = self.validation_schema();
         crate::tool_validation::coerced_arguments(&definition, arguments)
     }
+    /// The arguments inside a call a model wrote into this tool's arguments
+    /// (`{"function": "read", "arguments": {...}}`), or why they cannot be
+    /// read so (see `tool_validation::unwrapped_call`); `None` for any other
+    /// arguments.
+    fn unwrapped_call(&self, arguments: &Value) -> Option<CoreResult<Value>> {
+        let mut definition = self.definition();
+        definition.input_schema = self.validation_schema();
+        crate::tool_validation::unwrapped_call(&definition, arguments)
+    }
     /// A model's arguments with fields named the way other coding agents
     /// name them given this tool's names, and a call's `description` the
     /// tool does not take left out, when that is their only fault (see

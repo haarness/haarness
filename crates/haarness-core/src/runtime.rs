@@ -14625,14 +14625,37 @@ impl RunnerTask {
     /// the tool does not take runs without them (gpt-oss asks `read` for
     /// `line_start` and `line_end`), and the words returned, added to what
     /// the tool answers, say which fields were left out and which it takes.
+    ///
+    /// A call a model wrote inside the arguments, as if it called the tool
+    /// again there (`{"function": "read", "arguments": {...}}`), is that
+    /// call's arguments, read as any others; one that names another tool is
+    /// refused.
     fn coerce_tool_arguments(
         &self,
         name: &str,
         arguments: &mut serde_json::Value,
-    ) -> Option<String> {
+    ) -> CoreResult<Option<String>> {
         let tool = (name != LOAD_TOOL_NAME)
             .then(|| self.tools.get(name))
             .flatten();
+        if let Some(unwrapped) = tool
+            .as_ref()
+            .and_then(|tool| tool.unwrapped_call(arguments))
+        {
+            tracing::info!(thread = %self.thread.id, tool = name, "reading the call a model wrote inside its arguments");
+            *arguments = unwrapped?;
+        }
+        Ok(self.repaired_tool_arguments(name, tool, arguments))
+    }
+
+    /// The repairs [`Self::coerce_tool_arguments`] makes to arguments that
+    /// are the tool's own.
+    fn repaired_tool_arguments(
+        &self,
+        name: &str,
+        tool: Option<Arc<dyn crate::Tool>>,
+        arguments: &mut serde_json::Value,
+    ) -> Option<String> {
         let coerced = if name == LOAD_TOOL_NAME {
             crate::tool_validation::coerced_arguments(&crate::load_tool_definition(), arguments)
         } else {
@@ -15249,7 +15272,7 @@ impl RunnerTask {
             return Err(CoreError::Cancelled);
         }
         self.check_tool_name(agent, name, require_advertised)?;
-        let unused_fields = self.coerce_tool_arguments(name, &mut arguments);
+        let unused_fields = self.coerce_tool_arguments(name, &mut arguments)?;
         self.validate_tool_arguments(name, &arguments)?;
         if name == LOAD_TOOL_NAME {
             return self.execute_load_tool(&arguments);
