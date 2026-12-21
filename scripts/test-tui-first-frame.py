@@ -20,6 +20,12 @@ whose model lists are slow to come:
 - run: `haarness run --provider` with that provider, on a server that has
   just started: the run waits for the list and answers from the provider's
   first model, instead of saying the provider lists no models.
+
+A slow list may hold a first frame only for the server's start wait (at most
+3 s). Each first frame is held to that wait plus 2 s more than a launch with no
+slow provider made just before it: on an idle computer such a launch takes about
+2 s, so the limit is the 7 s it always was, and on a busy one (scripts run side
+by side) starting the TUI and its server takes seconds longer either way.
 """
 
 import json
@@ -99,14 +105,21 @@ sessions = []
 servers = []
 
 
-def phase(name, protocol, base_url, echo, extra=()):
+# The most the server's start waits for model lists (`haarness_server::models::WAIT`).
+START_WAIT = 3
+# How far two launches one after the other may differ on a busy computer.
+SLACK = 2
+
+
+def phase(name, protocol, base_url, echo, extra=(), slow=True):
     workspace = root / name / "workspace"
     (workspace / ".haarness").mkdir(parents=True)
     defaults = '[defaults]\nprovider="echo"\nmodel="echo-1"\n' if echo else ""
     (workspace / ".haarness/config.toml").write_text(
         defaults
-        + f'[providers.slowlist]\nprotocol="{protocol}"\nname="Slow list"\n'
-        + f'base_url="{base_url}"\napi_key_env="SLOWLIST_KEY"\n[lsp]\nenabled=false\n'
+        + (f'[providers.slowlist]\nprotocol="{protocol}"\nname="Slow list"\n'
+           + f'base_url="{base_url}"\napi_key_env="SLOWLIST_KEY"\n' if slow else "")
+        + '[lsp]\nenabled=false\n'
         # An Ollama or LM Studio running on this computer would win the new chat.
         + '[providers.ollama]\nenabled=false\n[providers.lmstudio]\nenabled=false\n'
     )
@@ -137,25 +150,42 @@ def phase(name, protocol, base_url, echo, extra=()):
     return target, started, drawn - started
 
 
+def plain_launch(name):
+    """How long a first frame takes on this computer now with no provider slow to list its models: the
+    echo provider only. Its TUI is closed again; its server stops with the others."""
+    target, _, took = phase(name, None, None, echo=True, slow=False)
+    tmux("kill-session", "-t", target.split(":")[0])
+    return took
+
+
+def drawn_in_time(name, took, plain):
+    """The first frame came at most one start wait later than the launch with no slow provider."""
+    assert took < plain + START_WAIT + SLACK, (
+        f"{name}: the first frame took {took:.1f} s, a launch with no slow provider {plain:.1f} s")
+
+
 try:
     # Accepts connections into its backlog and never answers them.
     stalled = socket.socket()
     stalled.bind(("127.0.0.1", 0))
     stalled.listen(64)
     port = stalled.getsockname()[1]
+    plain = plain_launch("stalled-plain")
     target, _, took = phase("stalled", "openai-chat-completions", f"http://127.0.0.1:{port}/v1", echo=True,
                             extra=["ANTHROPIC_API_KEY=fixture-key", f"ANTHROPIC_BASE_URL=http://127.0.0.1:{port}"])
-    assert took < 7, f"the first frame took {took:.1f} s"
+    drawn_in_time("stalled", took, plain)
     tmux("send-keys", "-t", target, "-l", "hello first frame")
     tmux("send-keys", "-t", target, "Enter")
     wait(lambda: "Echo: hello first frame" in tmux("capture-pane", "-p", "-t", target), "stalled: the echo reply")
-    print(f"PASS the TUI draws in {took:.1f} s and runs a turn while a provider never lists its models", flush=True)
+    print(f"PASS the TUI draws in {took:.1f} s ({plain:.1f} s with no slow provider) and runs a turn while a provider "
+          "never lists its models", flush=True)
 
     late = ThreadingHTTPServer(("127.0.0.1", 0), LateModels)
     threading.Thread(target=late.serve_forever, daemon=True).start()
+    plain = plain_launch("late-plain")
     target, started, took = phase("late", "anthropic-messages", f"http://127.0.0.1:{late.server_port}/v1",
                                   echo=False)
-    assert took < 7, f"the first frame took {took:.1f} s"
+    drawn_in_time("late", took, plain)
     pane = tmux("capture-pane", "-p", "-t", target)
     assert "Loading models…" in pane and "Connect a provider" not in pane, pane
     filled = wait(
@@ -167,7 +197,8 @@ try:
     assert "is not connected" not in pane and "Connect a provider" not in pane, pane
     # The list is in about 8.5 s after launch.
     assert 7.5 <= filled - started < 12, f"the list showed {filled - started:.1f} s after launch"
-    print(f"PASS the TUI draws in {took:.1f} s and fills in the late list {filled - started:.1f} s after launch", flush=True)
+    print(f"PASS the TUI draws in {took:.1f} s ({plain:.1f} s with no slow provider) and fills in the late list "
+          f"{filled - started:.1f} s after launch", flush=True)
 
     # A run on a server that has only just started waits for the list.
     workspace = root / "run" / "workspace"
