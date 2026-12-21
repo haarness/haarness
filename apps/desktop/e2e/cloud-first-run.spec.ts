@@ -3,6 +3,8 @@ import { mkdtemp, mkdir, readdir, readFile, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
+import { stopChatHome } from "./fixtures/chat-home";
+
 // A brand-new person's first run on Haarness Cloud, end to end: a fresh profile
 // with nothing connected, a message typed before anything can answer it, the
 // welcome's "Use Haarness Cloud", the browser sign-in, and the answer, without
@@ -116,6 +118,8 @@ test("a new person's first message on Haarness Cloud is answered after one sign-
   } finally {
     await browser.close();
     await app.close();
+    // Desktop's server outlives the window; stop it before its folder goes.
+    stopChatHome(env.HAARNESS_BIN, env);
     await rm(root, { recursive: true, force: true });
   }
 });
