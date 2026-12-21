@@ -21551,18 +21551,30 @@ pub fn webfetch_address(written: &str) -> String {
     format!("{scheme}://{rest}")
 }
 
-/// Whether `host` names this computer or an address of a private network:
-/// `localhost` and the `.localhost` and `.local` names, and loopback,
-/// private, link-local and unspecified IP addresses, an IPv6 address that
-/// carries an IPv4 one judged as that address.
-fn on_this_computer_or_network(host: &str) -> bool {
+/// Whether `host` names this computer or an address of a private network,
+/// which an address typed without a scheme reaches over plain HTTP (as
+/// webfetch and the browser read one): `localhost` and the `.localhost` and
+/// `.local` names, Docker's `host.docker.internal`, and loopback, private,
+/// link-local and `0.x` IP addresses, an IPv6 address (with or
+/// without its brackets) that carries an IPv4 one judged as that address.
+/// A trailing dot and letter case change nothing; an IPv4 address written
+/// with leading zeros is no address here.
+#[must_use]
+pub fn on_this_computer_or_network(host: &str) -> bool {
     let host = host.trim_end_matches('.').to_ascii_lowercase();
+    let host = host
+        .strip_prefix('[')
+        .and_then(|inside| inside.strip_suffix(']'))
+        .unwrap_or(&host);
     let last = host.rsplit('.').next().unwrap_or_default();
-    if host == "localhost" || (host.contains('.') && matches!(last, "localhost" | "local")) {
+    if host == "localhost"
+        || host == "host.docker.internal"
+        || (host.contains('.') && matches!(last, "localhost" | "local"))
+    {
         return true;
     }
     let local_ipv4 = |ip: std::net::Ipv4Addr| {
-        ip.is_loopback() || ip.is_private() || ip.is_link_local() || ip.is_unspecified()
+        ip.is_loopback() || ip.is_private() || ip.is_link_local() || ip.octets()[0] == 0
     };
     match host.parse::<std::net::IpAddr>() {
         Ok(std::net::IpAddr::V4(ip)) => local_ipv4(ip),
@@ -29977,6 +29989,17 @@ mod tests {
             ("[64:ff9b::a00:2]/x", "http://[64:ff9b::a00:2]/x"),
             ("8.8.8.8/dns", "https://8.8.8.8/dns"),
             ("[::ffff:8.8.8.8]/dns", "https://[::ffff:8.8.8.8]/dns"),
+            // The browser reads a typed address by the same rule: Docker's
+            // host, a trailing dot, `0.x` addresses; leading zeros, which
+            // browsers read as octal, are no local address.
+            (
+                "host.docker.internal:3000/x",
+                "http://host.docker.internal:3000/x",
+            ),
+            ("localhost.:3000/x", "http://localhost.:3000/x"),
+            ("0.0.0.0:8000/", "http://0.0.0.0:8000/"),
+            ("0.1.2.3/x", "http://0.1.2.3/x"),
+            ("010.0.0.1/x", "https://010.0.0.1/x"),
             // Written with a scheme, or not an address at all: as written.
             ("https://example.com/a", "https://example.com/a"),
             ("ftp://example.com/a", "ftp://example.com/a"),

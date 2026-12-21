@@ -554,33 +554,14 @@ fn destination_origin(method: &str, args: &Value) -> Option<String> {
     .to_ascii_lowercase();
     web_origin(&format!(
         "{}://{value}",
-        if plain_http_host(&host) {
+        // Desktop's `normalizeURL` reads a typed address the same way.
+        // `[::1` is the IPv6 address without its closing bracket.
+        if haarness_core::on_this_computer_or_network(host.trim_start_matches('[')) {
             "http"
         } else {
             "https"
         }
     ))
-}
-
-/// Whether a typed address without a scheme on `host` (lowercase; an IPv6
-/// address without its closing `]`) is reached over plain HTTP, as servers
-/// on this computer or the local network serve: `localhost` and its
-/// subdomains, loopback, `0.0.0.0`, private and link-local IPv4 addresses,
-/// mDNS `.local` names and Docker's host. Desktop's `normalizeURL` reads
-/// typed addresses the same way.
-fn plain_http_host(host: &str) -> bool {
-    // The last label of `app.localhost` and `printer.local`.
-    let top = host.rsplit_once('.').map(|(_, top)| top);
-    if matches!(host, "localhost" | "[::1" | "host.docker.internal")
-        || matches!(top, Some("localhost" | "local"))
-    {
-        return true;
-    }
-    let Ok(ip) = host.parse::<std::net::Ipv4Addr>() else {
-        return false;
-    };
-    let [a, ..] = ip.octets();
-    ip.is_loopback() || ip.is_private() || ip.is_link_local() || a == 0
 }
 
 /// Whether `origin` is the `www.` twin of `primary` (one adds or strips a
@@ -2224,6 +2205,16 @@ mod tests {
             ("172.32.0.1", "https://172.32.0.1"),
             ("example.test/a", "https://example.test"),
             ("localhost.example.com", "https://localhost.example.com"),
+            // The rule webfetch reads a typed address by: a trailing dot,
+            // private IPv6 addresses, an IPv4 one carried in IPv6.
+            ("localhost.:3000", "http://localhost:3000"),
+            ("[fd12::5]:8080", "http://[fd12::5]:8080"),
+            ("[fe80::1]", "http://[fe80::1]"),
+            ("[::ffff:192.168.1.2]:80", "http://[::ffff:c0a8:102]"),
+            ("[2001:db8::1]", "https://[2001:db8::1]"),
+            // Leading zeros are no address here (browsers read them as
+            // octal): not plain HTTP.
+            ("010.0.0.1", "https://8.0.0.1"),
         ] {
             assert_eq!(origin(typed).as_deref(), Some(expected), "{typed}");
         }

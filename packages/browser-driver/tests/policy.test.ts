@@ -43,6 +43,14 @@ test("URLs normalise to HTTP(S) or about:blank", () => {
     assert.equal(normalizeURL(local), `http://${local}`, local);
   for (const remote of ["172.32.0.1", "8.8.8.8", "example.local.test", "localhost.example.com"])
     assert.equal(normalizeURL(remote), `https://${remote}`, remote);
+  // The rule the server and webfetch read a typed address by: a trailing
+  // dot, private IPv6 addresses and an IPv4 one carried in IPv6 are local.
+  for (const local of ["localhost.:3000", "[fd12::5]:8080", "[fe80::1]", "[::ffff:192.168.1.2]:80", "[::]:9000", "[64:ff9b::a00:2]", "0.1.2.3"])
+    assert.equal(normalizeURL(local), `http://${local}`, local);
+  // Leading zeros are octal to a browser (010.0.0.1 is 8.0.0.1): no local
+  // address, as on the server.
+  for (const remote of ["010.0.0.1", "0177.0.0.1:3000", "192.168.01.2", "[2001:db8::1]", "[::ffff:8.8.8.8]"])
+    assert.equal(normalizeURL(remote), `https://${remote}`, remote);
   assert.equal(normalizeURL(" "), "about:blank");
   assert.throws(() => normalizeURL("file:///etc/passwd"), /Only HTTP, HTTPS, and about:blank/);
   assert.equal(destinationOrigin("https://user:pw@example.test/"), undefined);
