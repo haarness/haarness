@@ -3,7 +3,6 @@
 import json
 import os
 from pathlib import Path
-import shlex
 import subprocess
 import tempfile
 import time
@@ -11,6 +10,7 @@ import urllib.request
 import uuid
 
 import e2e_scratch
+import e2e_tmux
 
 ROOT = Path(__file__).resolve().parents[1]
 BINARY = Path(os.environ.get("HAARNESS_BIN", ROOT / "target/debug/haarness")).resolve()
@@ -57,9 +57,13 @@ def main():
 
         def launch(index, thread):
             subprocess.run(["tmux", "kill-session", "-t", session], capture_output=True)
-            command = shlex.join(["env", *[f"{key}={env[key]}" for key in ("HAARNESS_HOME", "HAARNESS_DATA_DIR", "HAARNESS_TEST_PROVIDER")], str(BINARY), "--workspace", str(workspaces[index]), "--trust-project", "--thread", thread])
+            # The pane runs with the script's own environment, not a running tmux server's: usage
+            # statistics off and Haarness Cloud out of reach, as for every Haarness the script starts.
+            command = e2e_tmux.pane_command(env, [BINARY, "--workspace", workspaces[index], "--trust-project", "--thread", thread])
             run(["tmux", "new-session", "-d", "-x", "140", "-y", "40", "-s", session, command])
-            until(lambda: "review" in capture().lower(), "TUI did not open")
+            # The chat's model in the status line: the TUI has drawn the chat
+            # and takes keys.
+            until(lambda: "Echo 1" in capture(), "TUI did not open")
 
         def submit(index, thread, text=None, expected=None, recall=True):
             api = clients[index]
