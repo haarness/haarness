@@ -1,0 +1,182 @@
+#!/usr/bin/env python3
+"""Tool calls that read a model's slips the way it meant them, through a real daemon.
+
+Drives an isolated workspace daemon with the echo provider (no paid model), and
+checks each call's result as the chat records it (`is_error` included):
+
+- output: `bash_output` reads a background command that exited non-zero, waits
+  for it with a wait longer than the longest (cut to it), finds a line with a
+  pattern that is no regular expression (looked for as written), and takes
+  the id under another agent's field name (`bash_id`). None of it is an error.
+- record: after the daemon restarts, a command it no longer follows is
+  answered from the chat's record (how it ended and the end of its output),
+  and an id the chat never had is refused with the commands it has.
+- patch: an apply_patch hunk whose context recurs goes to the first place
+  after the hunk before it, as Codex applies it; a first hunk that names no
+  place where its lines recur is refused with the lines it could mean.
+- edit: an edit whose old text has other indentation than the file's is
+  made in the one place it means, the new text indented as the file is.
+- wrapper: a call written inside a tool's arguments (`{"name": ..., "arguments":
+  "{...}"}`) runs as the call it holds; one naming another tool is refused.
+"""
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import time
+import urllib.error
+import urllib.request
+import uuid
+
+import e2e_scratch
+from e2e_env import ISOLATED
+
+REPO = Path(__file__).resolve().parents[1]
+BINARY = Path(os.environ.get("HAARNESS_BIN", REPO / "target/debug/haarness")).resolve()
+
+root = Path(tempfile.mkdtemp(prefix="haarness-tool-tolerance-")).resolve()
+home, workspace = root / "home", root / "workspace"
+home.mkdir()
+(workspace / ".haarness").mkdir(parents=True)
+(workspace / ".haarness/config.toml").write_text(
+    '[defaults]\nprovider="echo"\nmodel="echo-1"\n[permissions]\nbash="allow"\nedit="allow"\n[lsp]\nenabled=false\n'
+    "[execution]\nshell_timeout_ms=30000\n")
+env = {**ISOLATED, "PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": str(home), "HAARNESS_HOME": str(home),
+       "HAARNESS_DATA_DIR": str(root / "data"), "USER": os.environ.get("USER", "fixture"), "LANG": "en_US.UTF-8",
+       "HAARNESS_TEST_PROVIDER": "1"}
+args = [str(BINARY), "--workspace", str(workspace), "--trust-project"]
+connection = {}
+passed = 0
+
+
+def run(command, **kwargs):
+    return subprocess.run(command, check=True, capture_output=True, text=True, **kwargs).stdout
+
+
+def until(check, label, timeout=30):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        value = check()
+        if value:
+            return value
+        time.sleep(0.05)
+    raise AssertionError(label)
+
+
+def connect():
+    connection.clear()
+    connection.update(json.loads(run(args + ["desktop"], input='{"action":"connect"}', env=env, timeout=90)))
+
+
+def api(path, body=None, method=None):
+    request = urllib.request.Request(
+        connection["url"] + "/v1" + path, data=None if body is None else json.dumps(body).encode(),
+        headers={"Authorization": "Bearer " + connection["token"], "Content-Type": "application/json"},
+        method=method or ("GET" if body is None else "POST"))
+    try:
+        with urllib.request.urlopen(request, timeout=60) as response:
+            raw = response.read()
+            return json.loads(raw) if raw else None
+    except urllib.error.HTTPError as error:
+        return {"http": error.code, "error": error.read().decode()}
+
+
+def chat():
+    return api("/threads", {"provider": "echo", "model": "echo-1"})["id"]
+
+
+def call(thread, name, arguments, timeout=60):
+    """Run one tool call in a turn of its own, and return its recorded result."""
+    text = f"!tool {name} " + (arguments if isinstance(arguments, str) else json.dumps(arguments))
+    started = api(f"/threads/{thread}/turns", {"requestId": str(uuid.uuid4()), "text": text})
+    assert "id" in started, started
+    until(lambda: api(f"/turns/{started['id']}")["status"] not in ("queued", "running"),
+          f"the {name} call did not finish", timeout)
+    results = [item["data"] for item in api(f"/threads/{thread}/items")
+               if item["data"]["type"] == "tool_result" and item["turnId"] == started["id"]]
+    assert results, f"the {name} call has no result"
+    return results[-1]
+
+
+def ok(message):
+    global passed
+    passed += 1
+    print("PASS " + message, flush=True)
+
+
+try:
+    connect()
+
+    # output
+    thread = chat()
+    started = call(thread, "bash", {"command": "printf 'Listening on (http://0.0.0.0:3000)\\n'; sleep 1; "
+                                               "printf 'boom\\n'; exit 3", "run_in_background": True})
+    command_id = started["metadata"]["command"]["id"]
+    matched = call(thread, "bash_output", {"id": command_id, "wait_seconds": 30, "until": "match",
+                                           "pattern": "Listening on (http"})
+    assert not matched["is_error"] and "Listening on (http://0.0.0.0:3000)" in matched["output"], matched
+    waited = call(thread, "bash_output", {"bash_id": command_id, "wait_seconds": 900})
+    assert not waited["is_error"], waited
+    assert "boom" in waited["output"] and "3" in waited["output"], waited
+    again = call(thread, "bash_output", {"id": command_id, "tail_lines": 5000})
+    assert not again["is_error"], again
+    ok("bash_output reads a command that exited non-zero, with a long wait, a plain-text pattern and bash_id")
+
+    # record
+    subprocess.run(args + ["serve", "--stop"], env=env, capture_output=True, timeout=60)
+    connect()
+    recorded = call(thread, "bash_output", {"id": command_id})
+    assert not recorded["is_error"], recorded
+    assert recorded["output"].startswith(f"Command {command_id} `printf") and "exited with code 3" in recorded["output"], \
+        recorded
+    assert "boom" in recorded["output"], recorded
+    stopped = call(thread, "bash_stop", {"id": command_id})
+    assert not stopped["is_error"] and "had already ended" in stopped["output"], stopped
+    unknown = call(thread, "bash_output", {"id": "cmd_missing"})
+    assert unknown["is_error"] and "There is no command cmd_missing in this chat" in unknown["output"], unknown
+    ok("after a restart a command no longer followed is answered from the chat's record")
+
+    # patch
+    thread = chat()
+    (workspace / "steps.py").write_text(
+        "def start():\n    if ready:\n        go()\n    return\n\n"
+        "def stop():\n    if ready:\n        go()\n    return\n")
+    patched = call(thread, "apply_patch", {"input": (
+        "*** Begin Patch\n*** Update File: steps.py\n"
+        "@@ def start():\n     if ready:\n-        go()\n+        begin()\n"
+        "@@\n     if ready:\n-        go()\n+        end()\n"
+        "*** End Patch\n")})
+    assert not patched["is_error"], patched
+    assert (workspace / "steps.py").read_text() == (
+        "def start():\n    if ready:\n        begin()\n    return\n\n"
+        "def stop():\n    if ready:\n        end()\n    return\n"), (workspace / "steps.py").read_text()
+    refused = call(thread, "apply_patch", {"input": (
+        "*** Begin Patch\n*** Update File: steps.py\n@@\n     return\n+    # done\n*** End Patch\n")})
+    assert refused["is_error"] and "ambiguous (2 matches, at lines 4, 9)" in refused["output"], refused
+    ok("apply_patch follows the cursor through repeated context, and says which lines a placeless hunk could mean")
+
+    # edit
+    thread = chat()
+    (workspace / "server.py").write_text("class Server:\n    def run(self):\n        self.listen()\n        self.serve()\n")
+    edited = call(thread, "edit", {"path": "server.py", "old": "def run(self):\n    self.listen()",
+                                   "new": "def run(self):\n    self.bind()\n    self.listen()"})
+    assert not edited["is_error"] and "it was found" in edited["output"], edited
+    assert (workspace / "server.py").read_text() == (
+        "class Server:\n    def run(self):\n        self.bind()\n        self.listen()\n        self.serve()\n"), \
+        (workspace / "server.py").read_text()
+    ok("an edit written with other indentation is made in the one place it means, indented as the file is")
+
+    # wrapper
+    thread = chat()
+    (workspace / "note.txt").write_text("hello\n")
+    wrapped = call(thread, "read", {"name": "read", "arguments": json.dumps({"path": "note.txt"})})
+    assert not wrapped["is_error"] and "hello" in wrapped["output"], wrapped
+    other = call(thread, "read", {"function": "bash", "arguments": {"command": "ls"}})
+    assert other["is_error"] and "Call bash itself" in other["output"], other
+    ok("a call written inside a tool's arguments runs as the call it holds")
+finally:
+    if connection:
+        subprocess.run(args + ["serve", "--stop"], env=env, capture_output=True, timeout=60)
+    print(f"{passed} passed", flush=True)
+    e2e_scratch.settle(root)
