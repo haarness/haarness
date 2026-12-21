@@ -1,4 +1,4 @@
-import type { ProviderInfo, Thread } from "@haarness/sdk";
+import type { ProviderInfo } from "@haarness/sdk";
 
 export interface ModelKey {
   provider: string;
@@ -28,7 +28,10 @@ export function readModelRecents(value: unknown): ModelKey[] {
 }
 
 /** Resolve before creating a thread, so the displayed model is the one sent.
- * Every choice must belong to a connected provider's current catalog. */
+ * Every choice must belong to a connected provider's current catalog. Only
+ * models the person picked count from before (`recent`), not the models
+ * earlier chats were given when nothing chose: a new chat then starts on the
+ * model the provider lists first, as Haarness Cloud's recommended one. */
 export function selectModel(input: {
   providers: ProviderInfo[];
   explicit?: Partial<ModelKey>;
@@ -36,7 +39,6 @@ export function selectModel(input: {
   defaultProvider?: string | null;
   defaultModel?: string | null;
   recent: ModelKey[];
-  threads: Thread[];
   /** Providers whose account cannot pay (a Haarness Cloud account with no
    * credit that can): every request to them is refused, so an automatic
    * choice skips them while another connected provider can answer. A model
@@ -75,13 +77,7 @@ export function selectModel(input: {
           )[0]
     : undefined;
   if (valid(configured)) return configured;
-  const history = [
-    ...input.recent,
-    // A chat's model may have been chosen for it, not by anyone.
-    ...input.threads
-      .filter((t) => !t.isSubagent && !skipped(t.provider))
-      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)),
-  ];
+  const history = input.recent;
   // A provider-only preference should keep its own recent/preferred model.
   const provider =
     !input.defaultModel &&

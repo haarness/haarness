@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import type { ProviderInfo, Thread } from "@haarness/sdk";
+import type { ProviderInfo } from "@haarness/sdk";
 import {
   parseModel,
   readModelRecents,
@@ -28,7 +28,6 @@ const provider = (
 const base = {
   providers: [provider("openai"), provider("custom")],
   recent: [],
-  threads: [],
 };
 test("model selection respects explicit, agent and configured choices before recents", () => {
   const input = {
@@ -76,36 +75,31 @@ test("automatic selection skips disconnected and stale candidates and prefers to
     undefined,
   );
 });
-test("valid recent choices and conversation history are reused without child-agent pollution", () => {
-  const threads = [
-    {
-      provider: "custom",
-      model: "other",
-      updatedAt: "2026-09-08",
-      isSubagent: true,
-    },
-    {
-      provider: "openai",
-      model: "other",
-      updatedAt: "2026-09-07",
-      title: "Old title",
-    },
-  ] as Thread[];
-  assert.deepEqual(selectModel({ ...base, threads }), {
-    provider: "openai",
-    model: "other",
-  });
+test("a new chat reuses a model the person picked, not one an earlier chat was given", () => {
+  // Nothing picked: the provider's own order (Haarness Cloud lists its
+  // recommended model first), whatever earlier chats ran on.
+  assert.deepEqual(selectModel(base), { provider: "openai", model: "preferred" });
+  // Earlier chats' models, as Desktop once passed them, count for nothing.
+  const earlier = {
+    ...base,
+    threads: [{ provider: "custom", model: "other", updatedAt: "2026-12-20", isSubagent: false }],
+  } as Parameters<typeof selectModel>[0];
+  assert.deepEqual(selectModel(earlier), { provider: "openai", model: "preferred" });
   assert.deepEqual(
-    selectModel({ ...base, threads, defaultProvider: "openai" }),
-    { provider: "openai", model: "other" },
+    selectModel({ ...base, recent: [{ provider: "custom", model: "other" }] }),
+    { provider: "custom", model: "other" },
   );
+  // A provider-only default keeps the model picked on it.
   assert.deepEqual(
     selectModel({
       ...base,
-      threads,
-      recent: [{ provider: "custom", model: "preferred" }],
+      recent: [
+        { provider: "custom", model: "other" },
+        { provider: "openai", model: "other" },
+      ],
+      defaultProvider: "openai",
     }),
-    { provider: "custom", model: "preferred" },
+    { provider: "openai", model: "other" },
   );
 });
 test("provider-only defaults use that provider's preferred model and partial config resolves safely", () => {
@@ -205,8 +199,6 @@ test("a configured default the provider retired falls back to a recent, then the
 
 test("an automatic model passes over a Cloud account that cannot pay while another provider can answer", () => {
   const providers = [provider("haarness"), provider("ollama")];
-  const thread = (provider: string, updatedAt: string) =>
-    ({ id: provider, provider, model: "preferred", updatedAt, isSubagent: false }) as unknown as Thread;
   // Paying: Cloud has its usual place.
   assert.deepEqual(selectModel({ ...base, providers }), { provider: "haarness", model: "preferred" });
   // Cannot pay: the other connected provider answers.
@@ -214,11 +206,6 @@ test("an automatic model passes over a Cloud account that cannot pay while anoth
     provider: "ollama",
     model: "preferred",
   });
-  // A chat that was on Cloud, chosen for it or not, does not pull new chats back to it.
-  assert.deepEqual(
-    selectModel({ ...base, providers, unpaid: ["haarness"], threads: [thread("haarness", "2026-11-07T10:00:00Z")] }),
-    { provider: "ollama", model: "preferred" },
-  );
   // A model picked, configured or chosen for this chat is kept.
   assert.deepEqual(
     selectModel({ ...base, providers, unpaid: ["haarness"], recent: [{ provider: "haarness", model: "other" }] }),
