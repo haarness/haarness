@@ -37,6 +37,11 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo run -p xtask -- architecture
       - run: cargo clippy --workspace --all-targets -- -D warnings
+      # Haarness asks lsof which program holds a local connection, and its
+      # tests check the answer; the runner image does not promise to have it.
+      - name: Install what tells whose a connection is
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y lsof
       # Every test binary runs, so one run shows every failure.
       - run: cargo test --workspace --no-fail-fast
       - run: cargo build --release -p haarness-cli
