@@ -734,7 +734,9 @@ fn output_within(
             }
             _ => {
                 let _ = child.kill();
-                let _ = child.wait();
+                // Stuck in the kernel (a stale mount), it ends only once that lets go, which can take minutes:
+                // it is waited for apart from the answer.
+                std::thread::spawn(move || child.wait());
                 return None;
             }
         }
