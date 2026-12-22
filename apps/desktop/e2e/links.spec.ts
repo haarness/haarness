@@ -330,10 +330,21 @@ test("inline code that names a project file opens it at its line; other code sta
       return built.map((menu) => menu.items.map((item) => (item.type === "separator" ? "-" : item.label)));
     });
   await menus();
-  await source.click({ button: "right" });
-  await input.click({ button: "right" });
+  // The message box offers Paste only while the clipboard holds something, and
+  // a CI runner's starts empty.
+  const clipboardBefore = await app.evaluate(({ clipboard }) => {
+    const text = clipboard.readText();
+    clipboard.writeText("words to paste");
+    return text;
+  });
   let built: string[][] = [];
-  await expect.poll(async () => (built = [...built, ...(await menus())]).at(-1) ?? []).toContain("Paste");
+  try {
+    await source.click({ button: "right" });
+    await input.click({ button: "right" });
+    await expect.poll(async () => (built = [...built, ...(await menus())]).at(-1) ?? []).toContain("Paste");
+  } finally {
+    await app.evaluate(({ clipboard }, text) => clipboard.writeText(text), clipboardBefore);
+  }
   for (const menu of built.slice(0, -1)) expect(menu.filter((label) => label !== "Copy")).toEqual([]);
 
   // A click opens the file at its line in the Files panel, the word the right-click selected

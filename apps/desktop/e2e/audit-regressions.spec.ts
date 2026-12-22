@@ -126,8 +126,10 @@ test("audit: pending saves retain newer edits and reject external conflicts with
   await expect(editor(page)).toHaveText("Newer unsaved version"); await expect(button(page, "Save")).toBeEnabled();
   await editor(page).press("ControlOrMeta+s"); await expect(button(page, "Save")).toBeDisabled();
   expect(await readFile(join(a, "alpha.txt"), "utf8")).toBe("Newer unsaved version");
+  // Edited here first: an open file without edits follows the disk, and no conflict comes of it.
+  await editor(page).fill("Local edit");
   await writeFile(join(a, "alpha.txt"), "External edit");
-  await editor(page).fill("Local edit"); await editor(page).press("ControlOrMeta+s");
+  await editor(page).press("ControlOrMeta+s");
   await expect(page.getByRole("alert")).toContainText(/changed|conflict/i);
   await expect(editor(page)).toHaveText("Local edit"); await expect(button(page, "Save")).toBeEnabled();
   expect(await readFile(join(a, "alpha.txt"), "utf8")).toBe("External edit");
