@@ -882,6 +882,27 @@ test("sidebar Alt and an arrow step the chats the sidebar shows; on a focused ro
   await expect(row("Two")).toHaveAttribute("aria-current", "true");
 });
 
+test("sidebar a step from the message box leaves the keyboard where the person puts it while the chat loads", async () => {
+  const alpha = await open("alpha");
+  for (const title of ["One", "Two"])
+    await alpha.createThread({ title, provider: "echo", model: "echo-1" });
+  const row = (title: string) => project("alpha").getByRole("button", { name: title, exact: true });
+  await row("Two").click();
+  await expect(row("Two")).toHaveAttribute("aria-current", "true");
+  const composer = page.getByRole("textbox", { name: "Message", exact: true });
+  await composer.focus();
+  // The step and the move to a row in one go, before the chat can load.
+  const other = await row("Two").elementHandle();
+  await composer.evaluate((box, other) => {
+    box.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", code: "ArrowDown", altKey: true, bubbles: true, cancelable: true }));
+    (other as HTMLElement).focus();
+  }, other);
+  await expect(row("One")).toHaveAttribute("aria-current", "true");
+  await expect(composer).toBeVisible();
+  await page.waitForTimeout(500);
+  await expect(row("Two")).toBeFocused();
+});
+
 test("sidebar Focus sidebar shows a hidden sidebar and puts the keyboard on the open chat", async () => {
   const alpha = await open("alpha");
   await alpha.createThread({ title: "Focus me", provider: "echo", model: "echo-1" });

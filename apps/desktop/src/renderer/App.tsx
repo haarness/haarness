@@ -639,7 +639,11 @@ export function App() {
     let frames = 300;
     const land = () => {
       if (loading() && frames-- > 0) return void setTimeout(land, 16);
-      document.querySelector<HTMLElement>("[data-composer-input]")?.focus();
+      // Loading hides the message box, which drops the focus. A person who
+      // put the keyboard elsewhere meanwhile keeps it there.
+      const focused = document.activeElement;
+      if (!focused || focused === document.body)
+        document.querySelector<HTMLElement>("[data-composer-input]")?.focus();
     };
     setTimeout(land);
   }
