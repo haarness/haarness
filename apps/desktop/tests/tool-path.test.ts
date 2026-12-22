@@ -264,7 +264,10 @@ test("real folders: only one that is there, a folder, the person's, and writable
   const { HAARNESS_TOOL_PATH } = toolEnvironment({ platform: process.platform, env: { PATH: "/usr/bin:/bin", HOME: home }, accountHome: home });
   const tools = HAARNESS_TOOL_PATH?.split(":") ?? [];
   assert.ok(tools.includes(join(home, ".local/bin")));
-  for (const left of ["go/bin", ".deno/bin", ".cargo/bin", "bin", ".volta/bin"]) assert.ok(!tools.includes(join(home, left)), left);
+  for (const left of ["go/bin", ".deno/bin", ".cargo/bin", ".volta/bin"]) assert.ok(!tools.includes(join(home, left)), left);
+  // A folder its group may write in is the person's alone only where that group is their own, as Linux gives each person.
+  const ownGroup = process.platform === "linux" && process.getgid!() === process.getuid!();
+  assert.equal(tools.includes(join(home, "bin")), ownGroup, "bin");
 });
 
 /** A home with nvm's folder (`.nvm`, or `root`): these installed versions and these aliases. */

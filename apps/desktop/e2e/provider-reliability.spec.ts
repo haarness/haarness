@@ -91,7 +91,7 @@ test("agent switch discloses model and scope; filtered responses stay visible", 
 
 test("a pasted image the provider refuses is left out with a notice and the chat goes on", async ({}, info) => {
   test.setTimeout(150000);
-  const requests: { images: string[] }[] = [];
+  const requests: { messages: number; images: string[] }[] = [];
   // Anthropic's Messages API, refusing any request that carries an image.
   const server = createServer(async (request, response) => {
     let body = "";
@@ -105,7 +105,7 @@ test("a pasted image the provider refuses is left out with a notice and the chat
     const images = messages.flatMap((message, index) => Array.isArray(message.content)
       ? message.content.flatMap((block, at) => block.type === "image" ? [`messages.${index}.content.${at}|${block.source!.media_type}`] : [])
       : []);
-    requests.push({ images });
+    requests.push({ messages: messages.length, images });
     if (images.length) {
       response.statusCode = 400;
       response.setHeader("Content-Type", "application/json");
@@ -175,7 +175,8 @@ test("a pasted image the provider refuses is left out with a notice and the chat
     await expect(page.locator(".transcript")).toContainText("ANSWERED_WITHOUT_THE_IMAGE", { timeout: 30000 });
     await expect.poll(async () => (await client.activeTurns()).length).toBe(0);
     await page.locator(".transcript").screenshot({ path: info.outputPath("refused-image-notice.png") });
-    expect(requests.map(request => request.images)).toEqual([["messages.0.content.1|image/jpeg"], []]);
+    // The person's message is the last one sent; what the agent is told of its waiting tools goes before it.
+    expect(requests.map(request => request.images)).toEqual([[`messages.${requests[0].messages - 1}.content.1|image/jpeg`], []]);
     const items = await client.listItems(thread.id);
     expect(items.some(item => item.data.type === "error")).toBe(false);
     expect(errors).toEqual([]);

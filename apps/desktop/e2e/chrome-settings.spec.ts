@@ -1202,10 +1202,12 @@ test("[real setup] the setup dialog runs haarness browser setup into a test prof
   const manifestDir = env.HAARNESS_BROWSER_MANIFEST_DIR;
   const manifest = join(manifestDir, "ai.haarness.browser.json");
   const before = await realRegistrations();
-  // Reveal records instead of opening Finder.
+  // Finder and the person's browser record instead of opening.
   await app.evaluate(({ shell }) => {
     (globalThis as any).revealed = [];
+    (globalThis as any).opened = [];
     shell.showItemInFolder = (path: string) => void (globalThis as any).revealed.push(path);
+    shell.openExternal = async (url: string) => void (globalThis as any).opened.push(url);
   });
   // A test run without its own manifest folder refuses to register at all.
   await app.evaluate(() => {
@@ -1228,17 +1230,25 @@ test("[real setup] the setup dialog runs haarness browser setup into a test prof
     name: "ai.haarness.browser",
     path: join(data, "haarness-browser-host"),
     type: "stdio",
-    allowed_origins: ["chrome-extension://accdjhmcgljbadpeanajllmcembhkomn/"],
+    // The copy loaded unpacked, and the one from the Chrome Web Store.
+    allowed_origins: [
+      "chrome-extension://accdjhmcgljbadpeanajllmcembhkomn/",
+      "chrome-extension://coiilnhkjenilclbmdkmommknamllbde/",
+    ],
   });
   expect(await readFile(join(data, "haarness-browser-host"), "utf8")).toContain(`'${binary}' browser native-host`);
-  // Step 2 names the copied extension, and reveals only that folder.
+  // Step 2 leads to the extension's Chrome Web Store page, in place of the steps that load a folder by hand.
+  await expect(setupDialog()).toContainText("Add Haarness for Chrome from the Chrome Web Store, then pin it to the toolbar.");
+  await expect(setupDialog().locator(".chrome-substeps")).toHaveCount(0);
+  await setupDialog().getByRole("button", { name: "Open Chrome Web Store", exact: true }).click();
+  await expect
+    .poll(() => app.evaluate(() => (globalThis as any).opened))
+    .toEqual(["https://chromewebstore.google.com/detail/haarness/coiilnhkjenilclbmdkmommknamllbde"]);
+  // The extension is copied beside the wrapper all the same, for whoever loads it by hand; only that folder is revealed.
   const folder = join(data, "Haarness for Chrome");
-  await expect(setupDialog().locator(".chrome-substeps code").nth(1)).toHaveText(folder);
   expect(JSON.parse(await readFile(join(folder, "manifest.json"), "utf8")).version_name).toBe("0.1.1-preview.1");
-  await setupDialog()
-    .getByRole("button", { name: /^(Reveal in Finder|Show in Explorer|Show in file manager)$/ })
-    .click();
-  await expect.poll(() => app.evaluate(() => (globalThis as any).revealed)).toEqual([folder]);
+  await page.evaluate(() => window.haarness.chromeReveal());
+  expect(await app.evaluate(() => (globalThis as any).revealed)).toEqual([folder]);
   await expect(setupDialog().getByRole("alert")).toHaveCount(0);
   // Step 3: the extension connecting to this project finishes setup.
   const extension = await fakeExtension();
