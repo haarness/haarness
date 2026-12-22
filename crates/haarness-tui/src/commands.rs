@@ -5592,7 +5592,11 @@ pub(crate) fn trial_url(billing_url: &str) -> String {
         .query_pairs()
         .find(|(key, _)| key == "accountId")
         .map(|(_, value)| value.into_owned());
-    let home = url.path().strip_suffix("/billing").unwrap_or("/app").to_owned();
+    let home = url
+        .path()
+        .strip_suffix("/billing")
+        .unwrap_or("/app")
+        .to_owned();
     url.set_path(&home);
     url.set_fragment(None);
     url.set_query(None);

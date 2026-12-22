@@ -264,9 +264,9 @@ fn is_default_data_dir(data: &Path) -> bool {
         }
     }
     for home in homes {
-        if let Ok(layout) = layout::Layout::resolve(&home, None, |key| {
-            std::env::var_os(key).map(PathBuf::from)
-        }) {
+        if let Ok(layout) =
+            layout::Layout::resolve(&home, None, |key| std::env::var_os(key).map(PathBuf::from))
+        {
             let default_data = dunce::canonicalize(&layout.data).unwrap_or(layout.data);
             if default_data == canonical {
                 return true;
@@ -435,7 +435,8 @@ fn workspace_need(command: Option<&Command>) -> WorkspaceNeed {
 }
 
 fn build_workflow_catalog(paths: &Paths, workspace: &Path, trust: bool) -> WorkflowCatalog {
-    let plugin_roots = plugins::all_enabled_roots(&paths.data, paths.config_dir(), workspace, trust);
+    let plugin_roots =
+        plugins::all_enabled_roots(&paths.data, paths.config_dir(), workspace, trust);
     let mut workflow_catalog =
         WorkflowCatalog::for_workspace_with_config_dir(workspace, Some(paths.config_dir()))
             .with_project_config(trust);
@@ -4569,8 +4570,8 @@ async fn execute_schedule(
     let result = async {
         // Resolve the schedule's configured workspace only after confirming
         // the schedule exists, so an invalid trigger never registers a folder.
-        let schedule_workspace = dunce::canonicalize(&schedule.workspace)
-            .unwrap_or_else(|_| schedule.workspace.clone());
+        let schedule_workspace =
+            dunce::canonicalize(&schedule.workspace).unwrap_or_else(|_| schedule.workspace.clone());
         let workspace_manager = paths.workspace_manager()?;
         let registered = workspace_manager
             .register_local(&schedule_workspace)

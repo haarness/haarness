@@ -233,9 +233,7 @@ fn token_count(value: &str) -> bool {
 /// inside a nested URL cannot leak. Borrowed when nothing is hidden.
 fn parameters(pairs: &str) -> Cow<'_, str> {
     fn value_of(segment: &str) -> &str {
-        segment
-            .split_once('=')
-            .map_or(segment, |(_, value)| value)
+        segment.split_once('=').map_or(segment, |(_, value)| value)
     }
     if pairs.is_empty() {
         return Cow::Borrowed(pairs);
@@ -269,7 +267,8 @@ fn parameters(pairs: &str) -> Cow<'_, str> {
         let value = value_of(segment);
         if value.contains('@') && value != REDACTED {
             redact_flags[index] = true;
-            if let Some(first_nested) = (0..index).find(|&at| value_of(segments[at].1).contains("//"))
+            if let Some(first_nested) =
+                (0..index).find(|&at| value_of(segments[at].1).contains("//"))
             {
                 for flag in &mut redact_flags[first_nested..=index] {
                     *flag = true;

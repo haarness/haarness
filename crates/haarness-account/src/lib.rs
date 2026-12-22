@@ -175,7 +175,12 @@ impl Config {
             ),
         };
         let digest = Sha256::digest(format!("{salt}\n{}\n{which}", self.api_url));
-        Some(digest[..8].iter().map(|byte| format!("{byte:02x}")).collect())
+        Some(
+            digest[..8]
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect(),
+        )
     }
     pub fn selected_account(&self) -> Option<String> {
         if self.api_key.is_some() {
@@ -516,9 +521,7 @@ impl Client {
     /// Signed in or not, it names the Cloud service (`apiUrl`) and whether it
     /// is the official one (`officialCloud`, `Config::official`).
     pub async fn status(&self) -> Result<Value> {
-        let signed_out = || {
-            json!({"loggedIn":false,"apiUrl":self.config.api_url,"officialCloud":self.config.official()})
-        };
+        let signed_out = || json!({"loggedIn":false,"apiUrl":self.config.api_url,"officialCloud":self.config.official()});
         if !self.config.signed_in() {
             return Ok(signed_out());
         }
@@ -854,7 +857,10 @@ impl Login {
         // Names this sign-in (`Config::sign_in_id`) now that it is complete;
         // it only names it for usage statistics, so a failure is not the
         // sign-in's.
-        let _ = fs::write(client.config.config_dir.join(SIGNED_IN_GENERATION), &self.generation);
+        let _ = fs::write(
+            client.config.config_dir.join(SIGNED_IN_GENERATION),
+            &self.generation,
+        );
         Ok(())
     }
 }

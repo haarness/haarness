@@ -4272,25 +4272,31 @@ mod tests {
         let mut raw: serde_json::Value =
             serde_json::from_slice(&fs::read(&registry_path).unwrap()).unwrap();
         let canonical_chat = dunce::canonicalize(&chat_dir).unwrap();
-        raw["projects"].as_array_mut().unwrap().push(serde_json::json!({
-            "id": "legacy-chat-project",
-            "name": "chat-6532",
-            "root": canonical_chat.display().to_string(),
-            "git": false,
-            "createdAt": Utc::now(),
-        }));
-        raw["workspaces"].as_array_mut().unwrap().push(serde_json::json!({
-            "id": "legacy-chat-workspace",
-            "projectId": "legacy-chat-project",
-            "name": "chat-6532",
-            "path": canonical_chat.display().to_string(),
-            "kind": "local",
-            "managed": false,
-            "createdAt": Utc::now(),
-            "lastOpenedAt": Utc::now(),
-            "exists": true,
-            "chatHome": false,
-        }));
+        raw["projects"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "id": "legacy-chat-project",
+                "name": "chat-6532",
+                "root": canonical_chat.display().to_string(),
+                "git": false,
+                "createdAt": Utc::now(),
+            }));
+        raw["workspaces"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "id": "legacy-chat-workspace",
+                "projectId": "legacy-chat-project",
+                "name": "chat-6532",
+                "path": canonical_chat.display().to_string(),
+                "kind": "local",
+                "managed": false,
+                "createdAt": Utc::now(),
+                "lastOpenedAt": Utc::now(),
+                "exists": true,
+                "chatHome": false,
+            }));
         fs::write(&registry_path, serde_json::to_vec(&raw).unwrap()).unwrap();
 
         let catalog = fixture.manager.list(None).unwrap();
