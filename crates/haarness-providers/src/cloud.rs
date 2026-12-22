@@ -631,17 +631,37 @@ fn copilot_model(entry: &serde_json::Value) -> Option<(ModelInfo, CopilotWire)> 
             .and_then(|value| value.get("tool_calls"))
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(true),
-        // A listed 0 says nothing about the model.
-        context_window: entry
-            .pointer("/capabilities/limits/max_context_window_tokens")
-            .and_then(serde_json::Value::as_u64)
-            .filter(|window| *window > 0),
+        context_window: copilot_window(entry),
         max_output_tokens: entry
             .pointer("/capabilities/limits/max_output_tokens")
             .and_then(serde_json::Value::as_u64),
         pricing: None,
     };
     Some((model, wire))
+}
+
+/// The context window a Copilot model can use: the one its entry lists, but
+/// no more than the prompt Copilot takes (`max_prompt_tokens`) and the reply
+/// together. Copilot often holds a model to a prompt far below its window
+/// (64,000 tokens of GPT-4o's or GPT-4.1's 128,000) and refuses a longer one
+/// ("prompt token count of 105923 exceeds the limit of 64000"), so a chat
+/// compacts before it gets there: a twentieth below it, since Copilot counts
+/// the prompt with its own tokenizer. A listed 0 says nothing about the model.
+fn copilot_window(entry: &serde_json::Value) -> Option<u64> {
+    let limit = |name: &str| {
+        entry
+            .pointer(&format!("/capabilities/limits/{name}"))
+            .and_then(serde_json::Value::as_u64)
+            .filter(|tokens| *tokens > 0)
+    };
+    let window = limit("max_context_window_tokens");
+    let usable = limit("max_prompt_tokens").map(|prompt| {
+        (prompt - prompt / 20).saturating_add(limit("max_output_tokens").unwrap_or(0))
+    });
+    match (window, usable) {
+        (Some(window), Some(usable)) => Some(window.min(usable)),
+        (window, usable) => window.or(usable),
+    }
 }
 
 /// The models assumed when none are configured: current Gemini models served
@@ -1216,6 +1236,38 @@ mod tests {
             "an entry without endpoints is a chat model"
         );
         assert_eq!(unknown.context_window, None, "a listed 0 is no window");
+        // Copilot's own entry for GPT-4o (2026-12-21): a 128,000-token window
+        // of which a prompt may take 64,000.
+        let (limited, _) = model(serde_json::json!({
+            "id":"gpt-4o-2024-11-20",
+            "capabilities":{"type":"chat","limits":{
+                "max_context_window_tokens":128_000,
+                "max_output_tokens":16_384,
+                "max_prompt_tokens":64_000
+            }}
+        }))
+        .unwrap();
+        assert_eq!(
+            limited.context_window,
+            Some(60_800 + 16_384),
+            "the prompt limit, a twentieth below it, and the reply bound the usable window"
+        );
+        let (prompt_only, _) = model(serde_json::json!({
+            "id":"gpt-4.1",
+            "capabilities":{"limits":{"max_prompt_tokens":64_000}}
+        }))
+        .unwrap();
+        assert_eq!(prompt_only.context_window, Some(60_800));
+        let (roomy, _) = model(serde_json::json!({
+            "id":"claude-test",
+            "capabilities":{"limits":{
+                "max_context_window_tokens":200_000,
+                "max_output_tokens":32_000,
+                "max_prompt_tokens":200_000
+            }}
+        }))
+        .unwrap();
+        assert_eq!(roomy.context_window, Some(200_000));
         // A newer version than any known reasons even when its entry is silent.
         let (newer, _) = model(serde_json::json!({"id":"gpt-7"})).unwrap();
         assert!(newer.reasoning);

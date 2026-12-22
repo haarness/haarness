@@ -57,6 +57,12 @@ fn key(id: &str) -> ModelOrder<'_> {
         .filter(|part| part.len() < 4)
         .and_then(|part| part.parse().ok())
         .unwrap_or(0);
+    // A Gemini model named after an element alone (`gemini-helium`) is a
+    // Gemini 4 model, as `gemini-4-helium` says.
+    let (major, minor) = match family.1 {
+        "gemini" if major == 0 => crate::gemini::gemini_version(model).unwrap_or((0, 0)),
+        _ => (major, minor),
+    };
     let variant = match family.1 {
         "gpt" if model.contains("-astra") => 0,
         "gpt" if model.contains("-sol") => 1,
@@ -67,11 +73,13 @@ fn key(id: &str) -> ModelOrder<'_> {
         "claude" if model.contains("-fable") => 2,
         "claude" if model.contains("-haiku") => 3,
         // Gemini 4 is named by element: Carbon is the most capable, Neon
-        // replaces Argon, Hydrogen is the fast one.
+        // replaces Argon, Hydrogen is the fast one, and Helium (2026-12-18)
+        // comes at Hydrogen's price.
         "gemini" if model.contains("-carbon") => 0,
         "gemini" if model.contains("-neon") => 1,
         "gemini" if model.contains("-argon") => 2,
-        "gemini" if model.contains("-hydrogen") => 3,
+        "gemini" if model.contains("-helium") => 3,
+        "gemini" if model.contains("-hydrogen") => 4,
         _ if model.contains("-pro") => 0,
         _ if model.contains("-mini") || model.contains("-flash") && !model.contains("-lite") => 2,
         _ if model.contains("-nano") || model.contains("-lite") => 3,
@@ -119,6 +127,7 @@ mod tests {
             "google/gemini-4-carbon",
             "google/gemini-4-neon",
             "google/gemini-4-argon",
+            "google/gemini-helium",
             "google/gemini-4-hydrogen",
             "google/gemini-3.8-flash",
             "google/gemini-3.5-flash",

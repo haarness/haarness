@@ -999,7 +999,8 @@ pub const COMPAT_PRESETS: &[CompatiblePreset] = &[
         "xAI",
         "https://api.x.ai/v1",
         &["XAI_API_KEY"],
-        &["grok-4.7", "grok-4.3", "grok-build-0.1"],
+        // Not Grok Build 0.1, which xAI retired on 2026-11-19.
+        &["grok-4.7", "grok-4.3"],
     ),
     preset_with_models(
         "deepseek",

@@ -316,6 +316,7 @@ impl ModelProvider for GeminiProvider {
             crate::sse::send(self.client.post(url).headers(headers).json(&body), limits).await?;
         let trace = crate::RequestTrace::of(&response);
         let provider_id = self.id.clone();
+        let writes_uncounted = writes_cache_uncounted(&request.model);
         let mut events = json_stream(response, &trace, cancel, limits);
         Ok(Box::pin(try_stream! {
             let mut call_index = 0_u64;
@@ -352,7 +353,7 @@ impl ModelProvider for GeminiProvider {
                         }
                     }
                 }
-                if let Some(usage)=event.get("usageMetadata") { yield ProviderEvent::Usage { input_tokens:usage["promptTokenCount"].as_u64().unwrap_or(0),output_tokens:usage["candidatesTokenCount"].as_u64().unwrap_or(0)+usage["thoughtsTokenCount"].as_u64().unwrap_or(0),cache_read_tokens:usage["cachedContentTokenCount"].as_u64().unwrap_or(0),cache_write_tokens:0 }; }
+                if let Some(usage)=event.get("usageMetadata") { yield gemini_usage(usage, writes_uncounted); }
                 if event.pointer("/candidates/0/finishReason").is_some() {
                     let reason = event.pointer("/candidates/0/finishReason").and_then(Value::as_str).unwrap_or("completed");
                     trace.mark_finished();
@@ -388,6 +389,46 @@ pub(crate) fn without_max_items(mut schema: Value) -> Value {
     schema
 }
 
+/// Whether Google bills cache writes for `model` without counting them:
+/// from 2027-01-12, "cache writes on all Gemini 4 models cost 1.25x your
+/// service tier's base input rate" (its pricing page, 2026-12-21), while a
+/// response's usage names only the tokens read from the cache. Helium is one
+/// of them: Google's own model list names `gemini-4-helium` "Gemini 4
+/// Helium", and `gemini-helium` answers as it.
+fn writes_cache_uncounted(model: &str) -> bool {
+    gemini_generation(model).is_some_and(|generation| generation >= 4)
+}
+
+/// The fewest prompt tokens a Gemini 4 request is cached at: "Requests need
+/// at least 4,096 input tokens on Gemini 4 and Gemini 3 models" (Google's
+/// caching page, 2026-12-21). A shorter one writes nothing.
+const GEMINI_4_MIN_CACHED_PROMPT: u64 = 4_096;
+
+/// A Gemini usage report's counts. Where writes go uncounted (see
+/// [`writes_cache_uncounted`]), every prompt token not read from the cache
+/// of a prompt long enough to be cached is counted as written: Google writes
+/// no more than those, so a request's price is never shown below what Google
+/// charges. The price table's write rate is the input rate until writes
+/// cost more.
+fn gemini_usage(usage: &Value, writes_uncounted: bool) -> ProviderEvent {
+    let count = |name: &str| usage[name].as_u64().unwrap_or(0);
+    let input_tokens = count("promptTokenCount");
+    let cache_read_tokens = count("cachedContentTokenCount").min(input_tokens);
+    ProviderEvent::Usage {
+        input_tokens,
+        output_tokens: count("candidatesTokenCount") + count("thoughtsTokenCount"),
+        cache_read_tokens,
+        cache_write_tokens: if writes_uncounted && input_tokens >= GEMINI_4_MIN_CACHED_PROMPT {
+            input_tokens - cache_read_tokens
+        } else {
+            0
+        },
+    }
+}
+
+/// The element names Gemini 4's models go by.
+const GEMINI_4_ELEMENTS: &[&str] = &["hydrogen", "helium", "carbon", "neon", "argon"];
+
 /// The generation a Gemini model id names: 3 for `gemini-3.8-flash` and
 /// `gemini-3-pro-preview`, 4 for `gemini-4-argon`, nothing for an alias such
 /// as `gemini-flash-latest`. A `models/` or provider prefix is ignored.
@@ -396,9 +437,17 @@ fn gemini_generation(id: &str) -> Option<u32> {
 }
 
 /// The version a Gemini model id names: (3, 8) for `gemini-3.8-flash`,
-/// (4, 0) for `gemini-4-argon`.
-fn gemini_version(id: &str) -> Option<(u32, u32)> {
+/// (4, 0) for `gemini-4-argon`. A model named after an element without a
+/// number is a Gemini 4 model: Google released Helium as `gemini-helium`
+/// (2026-12-18), and `gemini-4-helium` answers as the same model.
+pub(crate) fn gemini_version(id: &str) -> Option<(u32, u32)> {
     let name = id.rsplit('/').next()?.strip_prefix("gemini-")?;
+    if GEMINI_4_ELEMENTS
+        .iter()
+        .any(|element| name.split('-').next() == Some(element))
+    {
+        return Some((4, 0));
+    }
     let number = |text: &str| -> Option<(u32, usize)> {
         let digits = text.bytes().take_while(u8::is_ascii_digit).count();
         Some((text[..digits].parse().ok()?, digits))
@@ -476,12 +525,16 @@ pub(crate) fn uses_thinking_level(id: &str) -> bool {
 /// `minimal` with a 400, as Flash from 3.7 and Pro from 3.1 do, and every
 /// later version is assumed to follow them; Pro before 3.1 takes low or high.
 /// Of Gemini 4, Neon and Hydrogen also take `xhigh`, which Argon and Carbon
-/// answer with a 400 (probed 2026-11-19 on the Gemini API and Vertex).
+/// answer with a 400 (probed 2026-11-19 on the Gemini API and Vertex), and
+/// Helium takes every level from `minimal` to `xhigh` (probed 2026-12-21).
 pub(crate) fn gemini_reasoning_efforts(id: &str) -> Vec<&'static str> {
     let name = id.rsplit('/').next().unwrap_or(id);
     let segment = |word: &str| name.split(['-', '.']).any(|part| part == word);
     let pro = segment("pro");
     match gemini_version(name) {
+        Some(version) if version >= (4, 0) && segment("helium") => {
+            vec!["minimal", "low", "medium", "high", "xhigh"]
+        }
         Some(version) if version >= (4, 0) && (segment("neon") || segment("hydrogen")) => {
             vec!["low", "medium", "high", "xhigh"]
         }
@@ -643,11 +696,14 @@ fn free_tier_first(mut models: Vec<ModelInfo>) -> Vec<ModelInfo> {
     models
 }
 
+/// The models offered before Google's list arrives, or when it can't be
+/// read. Not Gemini 4 Argon, which new projects can't call since 2026-12-15,
+/// nor Gemini 2.5, which Google stopped serving to new users on 2026-12-01.
 pub(crate) fn preferred_models() -> Vec<ModelInfo> {
     free_tier_first(vec![
         model("gemini-4-carbon"),
         model("gemini-4-neon"),
-        model("gemini-4-argon"),
+        model("gemini-helium"),
         model("gemini-4-hydrogen"),
         model("gemini-3.8-flash"),
         model("gemini-3.6-flash"),
@@ -656,9 +712,6 @@ pub(crate) fn preferred_models() -> Vec<ModelInfo> {
         model("gemini-3.1-flash-lite"),
         model("gemini-3.1-pro-preview"),
         model("gemini-3-flash-preview"),
-        model("gemini-2.5-pro"),
-        model("gemini-2.5-flash"),
-        model("gemini-2.5-flash-lite"),
     ])
 }
 fn provider_error(error: impl std::fmt::Display) -> CoreError {
@@ -844,6 +897,76 @@ mod tests {
 
     #[derive(Clone, Default)]
     struct FixtureState(Arc<Mutex<Vec<Value>>>);
+
+    /// Gemini 4's cache writes cost more than input from 2027-01-12 and go
+    /// uncounted: every prompt token not read from the cache counts as
+    /// written, so the price shown is never below Google's charge. Older
+    /// Gemini models count none.
+    #[test]
+    fn gemini_4_prompt_tokens_not_read_from_the_cache_count_as_written() {
+        for model in [
+            "gemini-4-neon",
+            "gemini-4-hydrogen",
+            "gemini-4-carbon",
+            "gemini-4-argon",
+            "gemini-helium",
+            "gemini-4-helium",
+            "models/gemini-helium",
+        ] {
+            assert!(super::writes_cache_uncounted(model), "{model}");
+        }
+        for model in [
+            "gemini-3.8-flash",
+            "gemini-3.1-pro-preview",
+            "gemini-2.5-pro",
+            "gemini-flash-latest",
+        ] {
+            assert!(!super::writes_cache_uncounted(model), "{model}");
+        }
+        let usage = json!({
+            "promptTokenCount": 100_000,
+            "cachedContentTokenCount": 60_000,
+            "candidatesTokenCount": 1_500,
+            "thoughtsTokenCount": 500
+        });
+        let ProviderEvent::Usage {
+            input_tokens,
+            output_tokens,
+            cache_read_tokens,
+            cache_write_tokens,
+        } = super::gemini_usage(&usage, true)
+        else {
+            panic!("a usage event");
+        };
+        assert_eq!(
+            (
+                input_tokens,
+                output_tokens,
+                cache_read_tokens,
+                cache_write_tokens
+            ),
+            (100_000, 2_000, 60_000, 40_000)
+        );
+        let ProviderEvent::Usage {
+            cache_write_tokens, ..
+        } = super::gemini_usage(&usage, false)
+        else {
+            panic!("a usage event");
+        };
+        assert_eq!(cache_write_tokens, 0);
+        // A prompt shorter than Google caches writes nothing.
+        let written = |prompt: u64| {
+            let usage = json!({"promptTokenCount": prompt, "candidatesTokenCount": 1});
+            match super::gemini_usage(&usage, true) {
+                ProviderEvent::Usage {
+                    cache_write_tokens, ..
+                } => cache_write_tokens,
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(written(4_095), 0);
+        assert_eq!(written(4_096), 4_096);
+    }
 
     #[test]
     fn the_gemini_api_takes_the_default_image_budget() {
@@ -1033,12 +1156,21 @@ data: {"responseId":"response-1","candidates":[{"content":{"role":"model"},"fini
                 "gemini-4-hydrogen",
                 "gemini-4-carbon",
                 "gemini-4-neon",
-                "gemini-4-argon",
+                "gemini-helium",
                 "gemini-3.8-flash"
             ]
         );
-        assert_eq!(listed.len(), 14);
-        assert!(!listed.iter().any(|id| id == "gemini-3.7-flash"));
+        assert_eq!(listed.len(), 11);
+        // Models Google no longer serves to new projects are not offered.
+        for retired in [
+            "gemini-3.7-flash",
+            "gemini-4-argon",
+            "gemini-2.5-pro",
+            "gemini-2.5-flash",
+            "gemini-2.5-flash-lite",
+        ] {
+            assert!(!listed.iter().any(|id| id == retired), "{retired}");
+        }
         // A newer free-tier model Google lists leads, a Hydrogen before a
         // Flash of an older generation; Lite, preview and dated models never
         // do.
@@ -1191,6 +1323,16 @@ data: {"responseId":"response-1","candidates":[{"content":{"role":"model"},"fini
             ("gemini-4-carbon", true, &["low", "medium", "high"]),
             ("gemini-4-neon", true, &["low", "medium", "high", "xhigh"]),
             (
+                "gemini-helium",
+                true,
+                &["minimal", "low", "medium", "high", "xhigh"],
+            ),
+            (
+                "models/gemini-4-helium",
+                true,
+                &["minimal", "low", "medium", "high", "xhigh"],
+            ),
+            (
                 "models/gemini-4-hydrogen",
                 true,
                 &["low", "medium", "high", "xhigh"],
@@ -1292,6 +1434,13 @@ data: {"responseId":"response-1","candidates":[{"content":{"role":"model"},"fini
             assert_eq!(level(model, "xhigh"), "high", "{model}");
             assert_eq!(level(model, "max"), "high", "{model}");
             assert_eq!(level(model, "none"), "low", "{model}");
+        }
+        // Helium, named without a version, thinks at a level, from minimal
+        // to xhigh, rather than within a token budget.
+        for model in ["gemini-helium", "gemini-4-helium"] {
+            assert_eq!(level(model, "none"), "minimal", "{model}");
+            assert_eq!(level(model, "max"), "xhigh", "{model}");
+            assert_eq!(level(model, "medium"), "medium", "{model}");
         }
     }
 
@@ -1522,7 +1671,7 @@ data: {"responseId":"response-1","candidates":[{"content":{"role":"model"},"fini
                 .info()
                 .models
                 .iter()
-                .any(|model| model.id == "gemini-4-argon")
+                .any(|model| model.id == "gemini-4-carbon")
         );
         provider.refresh_models(true).await;
         let models = provider.info().models;

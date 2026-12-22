@@ -212,9 +212,18 @@ impl OpenAiProvider {
     /// such as GitHub Copilot's: no sign-in renewal and no account catalog.
     pub(crate) fn for_endpoint(endpoint: String, key: String) -> Self {
         Self {
+            api_key: Some(SecretString::from(key)),
+            ..Self::for_keyless_endpoint(endpoint)
+        }
+    }
+
+    /// A Responses endpoint whose requests carry the key they are sent with
+    /// (see [`Self::stream_with_key`]).
+    pub(crate) fn for_keyless_endpoint(endpoint: String) -> Self {
+        Self {
             client: reqwest::Client::new(),
             endpoint,
-            api_key: Some(SecretString::from(key)),
+            api_key: None,
             auth_store: None,
             oauth: OpenAiOAuthClient::default(),
             refresh_lock: Arc::default(),
@@ -368,6 +377,9 @@ impl OpenAiProvider {
 
 enum RequestAuth {
     Api(String),
+    /// A server that takes requests without a key (see
+    /// [`OpenAiProvider::stream_with_key`]).
+    Keyless,
     OAuth {
         access: String,
         account_id: Option<String>,
@@ -632,8 +644,34 @@ impl ModelProvider for OpenAiProvider {
         request: ProviderRequest,
         cancel: CancellationToken,
     ) -> CoreResult<ProviderStream> {
-        let limits = request.parameters.limits;
         let auth = self.request_auth().await?;
+        self.stream_as(auth, request, cancel).await
+    }
+}
+
+impl OpenAiProvider {
+    /// `request` on this Responses endpoint with `key` as its bearer, or with
+    /// no `Authorization` header when there is none: a Chat Completions
+    /// provider's model that answers only here (see
+    /// `OpenAiCompatibleProvider::stream_responses`), whose key that provider
+    /// holds and renews.
+    pub(crate) async fn stream_with_key(
+        &self,
+        key: Option<String>,
+        request: ProviderRequest,
+        cancel: CancellationToken,
+    ) -> CoreResult<ProviderStream> {
+        let auth = key.map_or(RequestAuth::Keyless, RequestAuth::Api);
+        self.stream_as(auth, request, cancel).await
+    }
+
+    async fn stream_as(
+        &self,
+        auth: RequestAuth,
+        request: ProviderRequest,
+        cancel: CancellationToken,
+    ) -> CoreResult<ProviderStream> {
+        let limits = request.parameters.limits;
         let subscription = matches!(auth, RequestAuth::OAuth { .. });
         let model = {
             let accepted = self.chatgpt_accepted.read().unwrap().clone();
@@ -775,6 +813,7 @@ impl ModelProvider for OpenAiProvider {
         let post = |body: &Value| {
             let mut request = match &auth {
                 RequestAuth::Api(key) => self.client.post(&self.endpoint).bearer_auth(key),
+                RequestAuth::Keyless => self.client.post(&self.endpoint),
                 RequestAuth::OAuth {
                     access,
                     account_id,
@@ -847,7 +886,10 @@ impl ModelProvider for OpenAiProvider {
             // request: its usage limit and a plan without Codex are said in
             // words, with when the limit resets.
             return Err(subscription
-                .then(|| chatgpt_plan_refusal(&headers, &text, unix_millis() / 1000))
+                .then(|| {
+                    chatgpt_plan_refusal(&headers, &text, unix_millis() / 1000)
+                        .or_else(|| chatgpt_turned_away(status, &headers, &text))
+                })
                 .flatten()
                 .unwrap_or_else(|| {
                     // A ChatGPT sign-in's address is not the person's to set.
@@ -1232,6 +1274,38 @@ fn chatgpt_plan_refusal(
     Some(CoreError::Provider(format!(
         "{your_plan} has reached its usage limit{resets}. Every model on your ChatGPT sign-in counts toward it: wait for the reset, or choose a model from another provider for this chat."
     )))
+}
+
+/// A ChatGPT sign-in's request refused with a 403 that carries no words of
+/// OpenAI's: an empty body, or a web page instead of the API's JSON. OpenAI
+/// words its own refusals (a plan without Codex, a workspace's policy, a
+/// region it does not serve), so such a 403 comes from before the account
+/// was read: most often the network protection in front of chatgpt.com,
+/// which turns away some VPNs, proxies and shared networks with a challenge
+/// page (`cf-mitigated: challenge`). The transcript said only "HTTP 403
+/// Forbidden", which told nobody what to do.
+fn chatgpt_turned_away(
+    status: reqwest::StatusCode,
+    headers: &reqwest::header::HeaderMap,
+    body: &str,
+) -> Option<CoreError> {
+    if status != reqwest::StatusCode::FORBIDDEN || crate::sse::provider_error_detail(body).is_some()
+    {
+        return None;
+    }
+    let page = {
+        let lower = body.trim_start().to_ascii_lowercase();
+        lower.starts_with("<!doctype") || lower.starts_with("<html")
+    };
+    let challenged = headers
+        .get("cf-mitigated")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.eq_ignore_ascii_case("challenge"));
+    Some(CoreError::ProviderUnavailable(if page || challenged {
+        "ChatGPT's network protection turned this request away from this connection before it reached your account. A VPN, a proxy or some shared networks set it off: turn the VPN or proxy off, or try another network, then send the message again. Or choose a model from another provider.".into()
+    } else {
+        "ChatGPT turned this sign-in's request away without saying why. Check at chatgpt.com that your account and workspace still work, then connect OpenAI again to sign in afresh, or choose a model from another provider.".into()
+    }))
 }
 
 /// A plan as ChatGPT names it (`plus` is Plus); `None` for anything that is
@@ -2699,6 +2773,103 @@ mod tests {
             "Your ChatGPT Plus plan has reached its usage limit, which resets in about 3 hours. Every model on your ChatGPT sign-in counts toward it: wait for the reset, or choose a model from another provider for this chat."
         );
         assert_eq!(state.requests.lock().len(), 1);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A ChatGPT sign-in's request turned away with a bare 403 (a challenge
+    /// page, or nothing) says what happened and what to try, where the
+    /// transcript said only "HTTP 403 Forbidden"; a 403 in OpenAI's own words
+    /// keeps them.
+    #[tokio::test]
+    async fn a_chatgpt_request_turned_away_with_a_bare_403_says_what_to_do() {
+        async fn forbidden(State(state): State<FixtureState>) -> Response<Body> {
+            let case = state.requests.lock().len();
+            state.requests.lock().push(json!({}));
+            let response = Response::builder().status(403);
+            match case {
+                0 => response
+                    .header(CONTENT_TYPE, "text/html; charset=UTF-8")
+                    .header("cf-mitigated", "challenge")
+                    .body(Body::from(
+                        "<!DOCTYPE html><html><head><title>Just a moment...</title></head></html>",
+                    )),
+                1 => response.body(Body::empty()),
+                _ => response
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({"detail": "Codex is turned off for this workspace."}).to_string(),
+                    )),
+            }
+            .unwrap()
+        }
+        let state = FixtureState::default();
+        let router = Router::new()
+            .route("/responses", post(forbidden))
+            .with_state(state.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let root = std::env::temp_dir().join(format!(
+            "haarness-chatgpt-403-{}-{}",
+            std::process::id(),
+            crate::auth::unix_millis()
+        ));
+        let store = Arc::new(crate::auth::CredentialStore::new(root.join("auth.json")));
+        store
+            .set(
+                "openai",
+                &crate::auth::Credential::oauth(
+                    "live-token".into(),
+                    "refresh-1".into(),
+                    crate::auth::unix_millis() + 3_600_000,
+                    Some("account-1".into()),
+                ),
+            )
+            .unwrap();
+        let provider = OpenAiProvider::for_oauth_test(
+            format!("http://{address}/responses"),
+            format!("http://{address}"),
+            store,
+        );
+        let request = || ProviderRequest {
+            model: "gpt-6-luna".into(),
+            system: "test".into(),
+            messages: vec![ProviderMessage::Text {
+                role: "user".into(),
+                content: "hello".into(),
+            }],
+            tools: Vec::new(),
+            reasoning_effort: None,
+            parameters: haarness_core::RequestParameters::default(),
+            output_schema: None,
+        };
+        let mut said = Vec::new();
+        for _ in 0..3 {
+            let error = provider
+                .stream(request(), CancellationToken::new())
+                .await
+                .err()
+                .expect("a refused request");
+            said.push(error.to_string());
+        }
+        assert!(
+            said[0].starts_with(
+                "ChatGPT's network protection turned this request away from this connection"
+            ),
+            "{}",
+            said[0]
+        );
+        assert!(said[0].contains("turn the VPN or proxy off, or try another network"));
+        assert!(
+            said[1].starts_with("ChatGPT turned this sign-in's request away without saying why."),
+            "{}",
+            said[1]
+        );
+        assert_eq!(
+            said[2],
+            "provider error: HTTP 403 Forbidden: Codex is turned off for this workspace."
+        );
+        assert_eq!(state.requests.lock().len(), 3, "a 403 is not sent again");
         let _ = std::fs::remove_dir_all(root);
     }
 

@@ -123,7 +123,8 @@ pub(crate) fn shown_window(message: &str, refused: u64) -> Option<u64> {
 /// Qwen on DashScope ("Range of input length should be [1, 129024]"),
 /// DeepInfra ("exceeds maximum input length 131071"), Gemini ("exceeds the
 /// maximum number of tokens allowed (1048576)") and Claude ("prompt is too
-/// long: 210000 tokens > 200000 maximum").
+/// long: 210000 tokens > 200000 maximum"). GitHub Copilot's limit on the
+/// prompt alone is read by [`named_prompt_limit`].
 fn named_window(message: &str) -> Option<u64> {
     const BEFORE: [&str; 17] = [
         "maximum context length is ",
@@ -161,26 +162,81 @@ fn named_window(message: &str) -> Option<u64> {
         .min()
 }
 
+/// A limit a provider holds a model's prompt to, below its context window,
+/// as its refusal of a longer prompt names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PromptLimit {
+    /// The most prompt tokens the provider takes, by its own count.
+    pub limit: u64,
+    /// The refused prompt, by the provider's count.
+    pub counted: u64,
+}
+
+/// The limit on the prompt alone a refusal names: GitHub Copilot's
+/// "[model_max_prompt_tokens_exceeded] prompt token count of 105923 exceeds
+/// the limit of 64000", which holds GPT-4.1 and GPT-4o to 64,000 of their
+/// 128,000 tokens. The reply has room beside it, so it is no window.
+pub(crate) fn named_prompt_limit(message: &str) -> Option<PromptLimit> {
+    let number = |text: &str| {
+        text.chars()
+            .take_while(|c| c.is_ascii_digit() || *c == ',')
+            .filter(char::is_ascii_digit)
+            .collect::<String>()
+            .parse::<u64>()
+            .ok()
+    };
+    let lower = message.to_ascii_lowercase();
+    let (_, rest) = lower.split_once("prompt token count of ")?;
+    let counted = number(rest)?;
+    let (_, rest) = rest.split_once("exceeds the limit of ")?;
+    let limit = number(rest)?;
+    (limit >= LEAST_WINDOW).then_some(PromptLimit { limit, counted })
+}
+
+/// The most prompt tokens, by Haarness's count, to send where `limit` was
+/// named for a prompt Haarness counted as `refused` tokens: the limit in
+/// Haarness's measure where the provider counted more than Haarness did,
+/// less a twentieth for the two counts parting as a chat goes on.
+pub(crate) fn prompt_ceiling(limit: PromptLimit, refused: u64) -> u64 {
+    let measured = if refused > 0 && refused < limit.counted {
+        u64::try_from(u128::from(limit.limit) * u128::from(refused) / u128::from(limit.counted))
+            .unwrap_or(limit.limit)
+    } else {
+        limit.limit
+    };
+    measured - measured / 20
+}
+
 /// The ceilings learned for one model on one provider.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Ceiling {
-    /// The most prompt tokens one request may carry.
+    /// The most prompt tokens one request may carry within the account's
+    /// tokens a minute.
     pub input: Option<u64>,
     /// The most output tokens one reply may be asked for.
     pub output: Option<u64>,
     /// The context window a refusal of a request as too long showed.
     pub window: Option<u64>,
+    /// The most prompt tokens, by Haarness's count, the provider takes for
+    /// the model where it holds the prompt below the window (see
+    /// [`named_prompt_limit`]): a chat compacts before it gets there.
+    pub prompt: Option<u64>,
 }
 
 impl Ceiling {
     /// The window the tool policy sizes this model's tools for: its context
     /// window, or the account's ceiling where that is smaller.
     pub fn tool_window(self, context_window: Option<u64>) -> Option<u64> {
-        match (self.context_window(context_window), self.input) {
-            (Some(window), Some(ceiling)) => Some(window.min(ceiling)),
-            (None, Some(ceiling)) => Some(ceiling),
-            (window, None) => window,
-        }
+        [self.context_window(context_window), self.input, self.prompt]
+            .into_iter()
+            .flatten()
+            .min()
+    }
+
+    /// A compaction threshold (`limit`), no higher than the prompt the
+    /// provider takes.
+    pub fn within_prompt(self, limit: u64) -> u64 {
+        self.prompt.map_or(limit, |prompt| limit.min(prompt))
     }
 
     /// The model's context window: as its metadata states it
@@ -233,6 +289,42 @@ impl RequestCeilings {
         true
     }
 
+    /// Learns what a refusal of a request as too long (`message`) shows of
+    /// `model` on `provider`, given the refused request's size as Haarness
+    /// measured it (`refused`): a limit on the prompt alone where it names
+    /// one ([`named_prompt_limit`]), else the window ([`shown_window`]).
+    /// True when that is less than it knew.
+    pub fn learn_from_refusal(
+        &self,
+        provider: &str,
+        model: &str,
+        message: &str,
+        refused: u64,
+    ) -> bool {
+        match named_prompt_limit(message) {
+            Some(limit) => self.learn_prompt(provider, model, prompt_ceiling(limit, refused)),
+            None => shown_window(message, refused)
+                .is_some_and(|window| self.learn_window(provider, model, window)),
+        }
+    }
+
+    /// Learns that `model` on `provider` takes a prompt of no more than
+    /// `prompt` tokens. True when that is less than it knew.
+    pub fn learn_prompt(&self, provider: &str, model: &str, prompt: u64) -> bool {
+        if prompt < LEAST_WINDOW {
+            return false;
+        }
+        let mut ceiling = self
+            .learned
+            .entry((provider.to_owned(), model.to_owned()))
+            .or_default();
+        if ceiling.prompt.is_some_and(|known| known <= prompt) {
+            return false;
+        }
+        ceiling.prompt = Some(prompt);
+        true
+    }
+
     /// Learns that `model` on `provider` takes no more than `window` tokens
     /// of context ([`shown_window`]). True when that is less than it knew.
     pub fn learn_window(&self, provider: &str, model: &str, window: u64) -> bool {
@@ -254,9 +346,75 @@ impl RequestCeilings {
 #[cfg(test)]
 mod tests {
     use super::{
-        Ceiling, PerMinuteLimit, PerMinuteRefusal, RequestCeilings, per_minute_limit,
-        per_minute_refusal, shown_window,
+        Ceiling, PerMinuteLimit, PerMinuteRefusal, PromptLimit, RequestCeilings,
+        named_prompt_limit, per_minute_limit, per_minute_refusal, prompt_ceiling, shown_window,
     };
+
+    /// GitHub Copilot's words as it refused a 72,010-token prompt to GPT-4o
+    /// (2026-12-21).
+    const COPILOT: &str = "HTTP 400 Bad Request: [model_max_prompt_tokens_exceeded] prompt token count of 72010 exceeds the limit of 64000";
+
+    #[test]
+    fn copilots_limit_on_the_prompt_is_learned_as_a_prompt_ceiling_not_a_window() {
+        let named = PromptLimit {
+            limit: 64_000,
+            counted: 72_010,
+        };
+        assert_eq!(named_prompt_limit(COPILOT), Some(named));
+        assert_eq!(
+            named_prompt_limit(
+                "GitHub Copilot rejected the request: prompt token count of 105,923 exceeds the limit of 64,000"
+            ),
+            Some(PromptLimit {
+                limit: 64_000,
+                counted: 105_923
+            })
+        );
+        for other in [
+            "HTTP 400 Bad Request: This model's maximum context length is 32768 tokens.",
+            "prompt token count of 72010 exceeds the limit of 2048",
+            "the file exceeds the limit of 64000 bytes",
+        ] {
+            assert_eq!(named_prompt_limit(other), None, "{other}");
+        }
+        // Haarness counted at least as much as Copilot: the limit, less a
+        // twentieth.
+        assert_eq!(prompt_ceiling(named, 75_000), 60_800);
+        assert_eq!(prompt_ceiling(named, 72_010), 60_800);
+        // Haarness counted less than Copilot: the limit in Haarness's measure.
+        assert_eq!(prompt_ceiling(named, 70_000), 59_103);
+        let ceilings = RequestCeilings::default();
+        assert!(ceilings.learn_from_refusal("github-copilot", "gpt-4o", COPILOT, 75_000));
+        assert!(!ceilings.learn_from_refusal("github-copilot", "gpt-4o", COPILOT, 75_000));
+        let learned = ceilings.get("github-copilot", "gpt-4o");
+        assert_eq!(
+            learned,
+            Ceiling {
+                prompt: Some(60_800),
+                ..Ceiling::default()
+            }
+        );
+        // The window stays as stated, and tools are sized for the prompt.
+        assert_eq!(learned.context_window(Some(80_384)), Some(80_384));
+        assert_eq!(learned.tool_window(Some(80_384)), Some(60_800));
+        assert_eq!(learned.within_prompt(64_000), 60_800);
+        assert_eq!(learned.within_prompt(40_000), 40_000);
+        assert_eq!(Ceiling::default().within_prompt(64_000), 64_000);
+        // Other words still show the window.
+        assert!(ceilings.learn_from_refusal(
+            "acme",
+            "coder",
+            "This model's maximum context length is 32768 tokens. However, you requested 33905 tokens",
+            34_000
+        ));
+        assert_eq!(
+            ceilings.get("acme", "coder"),
+            Ceiling {
+                window: Some(32_768),
+                ..Ceiling::default()
+            }
+        );
+    }
 
     const TPM: &str = "HTTP 413 Payload Too Large: Request too large for model `openai/gpt-oss-120b` in organization `org_1` service tier `on_demand` on tokens per minute (TPM): Limit 8000, Requested 8421, please reduce your message size and try again. Need more tokens? Upgrade to Dev Tier today at https://console.groq.com/settings/billing";
     const ITPM: &str = "HTTP 413 Payload Too Large: Request too large for model `qwen/qwen3.8-27b` in organization `org_1` service tier `on_demand` on input tokens per minute (ITPM): Limit 7000, Requested 7185, please reduce your message size and try again.";

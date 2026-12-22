@@ -191,11 +191,14 @@ impl FailureKind {
             "couldn't renew your sign-in",
             "isn't signed in to ollama.com",
             "has no copilot plan",
+            "turned this sign-in's request away",
         ]) {
             return Self::Auth;
         }
         if says(&[
             "no longer offers ",
+            "has no server running it.",
+            "answers only on the responses api",
             "isn't included with a chatgpt sign-in",
             "isn't included with this chatgpt sign-in",
             "plan doesn't include",
@@ -249,6 +252,7 @@ impl FailureKind {
                 "kept breaking off mid-answer",
                 "broke off before it answered",
                 "isn't running. start it",
+                "turned this request away from this connection",
             ])
         {
             return Self::Network;
@@ -454,6 +458,12 @@ mod tests {
             &["gemini-3-flash-preview", "gemini-4-argon"],
         );
         let groq = provider("groq", "Groq", &["openai/gpt-oss-120b"]);
+        let copilot = provider("github-copilot", "GitHub Copilot", &["gpt-4.1", "gpt-4o"]);
+        let nvidia = provider(
+            "nvidia",
+            "NVIDIA NIM",
+            &["qwen/qwen3.5-397b-a17b", "moonshotai/kimi-k3"],
+        );
         let custom = provider("acme", "Acme", &[]);
         let cases: Vec<(&str, &ProviderInfo, &str, FailureKind)> = vec![
             // A key the provider refuses as a bad request.
@@ -575,6 +585,13 @@ mod tests {
                 "acme-9",
                 ModelUnavailable,
             ),
+            // NVIDIA's model with no instance left (a turn on 2026-12-19).
+            (
+                "HTTP 400 Bad Request: Function id '847b6e53-0133-452d-ab85-d7acf3ace723': DEGRADED function cannot be invoked",
+                &nvidia,
+                "qwen/qwen3.5-397b-a17b",
+                ModelUnavailable,
+            ),
             // Too long.
             (
                 "HTTP 400 Bad Request: prompt is too long: 250000 tokens > 200000 maximum",
@@ -592,6 +609,13 @@ mod tests {
                 "{\"error\":{\"message\":\"This model's maximum context length is 128000 tokens.\",\"type\":\"invalid_request_error\",\"code\":\"context_length_exceeded\"}}",
                 &custom,
                 "acme-1",
+                ContextOverflow,
+            ),
+            // GitHub Copilot's limit on the prompt (a turn on 2026-12-17).
+            (
+                "HTTP 400 Bad Request: [model_max_prompt_tokens_exceeded] prompt token count of 105923 exceeds the limit of 64000",
+                &copilot,
+                "gpt-4.1",
                 ContextOverflow,
             ),
             // Busy, broken, slow.
@@ -749,6 +773,25 @@ mod tests {
             (
                 CoreError::ProviderUnavailable(
                     "Provider acme isn't connected. Connect it, or pick another model.".into(),
+                ),
+                Auth,
+            ),
+            (
+                CoreError::ProviderUnavailable(
+                    "GPT-6 Cyber answers only on the Responses API, which x5 doesn't offer at https://gateway.example/v1/responses. Choose another model for this chat.".into(),
+                ),
+                ModelUnavailable,
+            ),
+            // A ChatGPT sign-in's bare 403: a challenge page, or nothing.
+            (
+                CoreError::ProviderUnavailable(
+                    "ChatGPT's network protection turned this request away from this connection before it reached your account. A VPN, a proxy or some shared networks set it off: turn the VPN or proxy off, or try another network, then send the message again. Or choose a model from another provider.".into(),
+                ),
+                Network,
+            ),
+            (
+                CoreError::ProviderUnavailable(
+                    "ChatGPT turned this sign-in's request away without saying why. Check at chatgpt.com that your account and workspace still work, then connect OpenAI again to sign in afresh, or choose a model from another provider.".into(),
                 ),
                 Auth,
             ),
