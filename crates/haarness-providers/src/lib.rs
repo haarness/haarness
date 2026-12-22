@@ -1439,6 +1439,17 @@ fn merge_discovered_models(
     models
 }
 
+/// Moves `id` to the front of `models`, keeping the rest in their order. A
+/// client gives a new chat a provider's first model (the TUI, the CLI,
+/// Desktop and the server alike), so a recommended model there is the one an
+/// automatic choice takes; a model the person chose, configured or used
+/// recently still wins over it.
+pub(crate) fn recommended_first(models: &mut [haarness_protocol::ModelInfo], id: &str) {
+    if let Some(index) = models.iter().position(|model| model.id == id) {
+        models[..=index].rotate_right(1);
+    }
+}
+
 fn is_snapshot(id: &str) -> bool {
     id.as_bytes()
         .windows(5)

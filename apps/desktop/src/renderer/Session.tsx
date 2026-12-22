@@ -452,7 +452,6 @@ export function Session() {
       defaultProvider: state.connection?.info.defaultProvider,
       defaultModel: state.connection?.info.defaultModel,
       recent: state.modelRecents,
-      threads: state.threads,
       unpaid: unpaidProviders(state.connection?.remote),
     }),
   );

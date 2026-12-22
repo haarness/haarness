@@ -166,7 +166,6 @@ function ScheduleForm(props: {
       defaultProvider: app.state.connection?.info.defaultProvider,
       defaultModel: app.state.connection?.info.defaultModel,
       recent: app.state.modelRecents,
-      threads: app.state.threads,
       unpaid: unpaidProviders(app.state.connection?.remote),
     });
   const initialModel =

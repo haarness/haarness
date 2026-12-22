@@ -1142,6 +1142,10 @@ fn is_provider_usage_limit(error: &CoreError) -> bool {
         "insufficient_quota",
         "resource_exhausted",
         "usage limit",
+        // Haarness Cloud's credits, held by the account's other requests until
+        // they finish ("…using the rest of your Haarness Cloud credits right
+        // now").
+        "haarness cloud credits right now",
     ]
     .iter()
     .any(|marker| message.contains(marker))
@@ -26562,6 +26566,8 @@ mod tests {
             "Haarness Cloud is already running as many of your requests at once as its rate limit allows. Try again in a moment, or once another chat or agent finishes.",
             "Haarness Cloud's router is at its rate limit for requests at once. Please retry in 17s.",
             "HTTP 429 Too Many Requests: Please retry in 3s.",
+            // The account's credits, held by its other requests until they finish.
+            "Your other requests are using the rest of your Haarness Cloud credits right now. Try again in a moment, or once another chat or agent finishes.",
         ]
         .map(|message| CoreError::Provider(message.into()));
         let mut budget = super::RetryBudget::default();
@@ -31536,6 +31542,9 @@ mod tests {
             "This request could cost more than a spending limit allows. Compact or shorten the conversation, or raise the limit on the API key in Haarness Cloud.",
             "This Haarness Cloud account is suspended. Open Billing at https://haarness.ai/app/billing for details.",
             "Routing your own provider keys through Haarness Cloud needs a plan or the free trial. Start the trial or choose a plan under Billing at https://haarness.ai/app/billing.",
+            // With credits left, the models they still cover for this request.
+            "GPT-6.3 Astra needs more Haarness Cloud credits than the $0.35 left for this request; Claude Sonnet 5.5 fits what's left. Choose it for this chat, or start the free trial, add credits or choose a plan under Billing at https://haarness.ai/app/billing.",
+            "GPT-6.3 Astra needs more Haarness Cloud credits than the $0.02 left for this request. Add credits or choose a plan under Billing at https://haarness.ai/app/billing.",
         ] {
             let error = CoreError::Provider(advice.into());
             assert_eq!(super::user_facing_error(&error), advice);

@@ -516,6 +516,12 @@ impl OpenAiCompatibleProvider {
                 // on this computer, one that can do the work.
                 models.sort_by_key(|model| local_rank(model, &weak));
             }
+            // Haarness Cloud names the model a new chat should start on
+            // (`haarness_recommended`), one its credits suit: first in the
+            // list, it is what every client's automatic choice takes.
+            if let Some(recommended) = recommended_model(&body) {
+                crate::recommended_first(&mut models, recommended);
+            }
             return Some(models);
         }
         None
@@ -1213,6 +1219,16 @@ fn apply_known_compatible_metadata(provider: &str, info: &mut ModelInfo) {
         }
         _ => {}
     }
+}
+
+/// The model a listing marks `"haarness_recommended": true`, as Haarness
+/// Cloud's routers do for the model a new chat should start on.
+fn recommended_model(body: &Value) -> Option<&str> {
+    body["data"]
+        .as_array()?
+        .iter()
+        .find(|entry| entry["haarness_recommended"].as_bool() == Some(true))?["id"]
+        .as_str()
 }
 
 fn discovered_model_info(
@@ -3279,8 +3295,17 @@ impl ModelProvider for OpenAiCompatibleProvider {
         };
         // A Cloud workspace's own router (the Haarness Cloud provider translates its errors itself).
         if self.server_output_limit && self.id != "haarness" {
-            events = Box::pin(futures::StreamExt::map(events, |event| {
-                event.map_err(crate::haarness_cloud::readable_router)
+            let (refused, listed) = (model.clone(), self.live_models.get(&self.models));
+            events = Box::pin(futures::StreamExt::map(events, move |event| {
+                event.map_err(|error| {
+                    crate::haarness_cloud::readable_router_for(
+                        error,
+                        crate::haarness_cloud::Refused {
+                            model: Some(&refused),
+                            models: &listed,
+                        },
+                    )
+                })
             }));
         }
         if self.id == "ollama" {
