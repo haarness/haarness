@@ -159,7 +159,9 @@ test("Plugin settings list Git marketplaces with Update and an automatic update 
   const root = await realpath(await mkdtemp(join(tmpdir(), "haarness-desktop-plugin-markets-")));
   const workspace = join(root, "project");
   const upstream = join(root, "upstream");
-  const bare = join(root, "upstream.git");
+  // An address too long for its row on every system: macOS keeps temporary
+  // folders deep down, Linux right under /tmp.
+  const bare = join(root, "a-team-repository-kept-in-a-folder-whose-name-alone-nearly-fills-the-row", "upstream.git");
   const binary = resolve(process.env.HAARNESS_BIN ?? "../../target/debug/haarness");
   const env = { ...process.env, HOME: join(root, "home"), HAARNESS_HOME: join(root, "home"), HAARNESS_DATA_DIR: join(root, "state"), HAARNESS_DESKTOP_DATA: join(root, "desktop"), HAARNESS_BIN: binary, HAARNESS_TEST_PROVIDER: "1", HAARNESS_DESKTOP_TEST: "1", HAARNESS_CLOUD_API_URL: "http://127.0.0.1:9" };
   delete (env as NodeJS.ProcessEnv).ELECTRON_RUN_AS_NODE;
@@ -216,7 +218,14 @@ test("Plugin settings list Git marketplaces with Update and an automatic update 
     const update = row.getByRole("button", { name: "Update", exact: true });
     await update.click();
     await expect(row).toContainText("Up to date");
-    const before = await row.boundingBox();
+    // Each change lists the marketplaces again and draws the rows anew, and a
+    // row just replaced has no size.
+    const height = async () => {
+      let found = 0;
+      await expect.poll(async () => (found = (await row.boundingBox())?.height ?? 0)).toBeGreaterThan(0);
+      return found;
+    };
+    const before = await height();
     await follow.click();
     await expect(follow).not.toBeChecked();
     const listed = () =>
@@ -224,7 +233,7 @@ test("Plugin settings list Git marketplaces with Update and an automatic update 
         .find((marketplace) => marketplace.name === "team-tools");
     await expect.poll(() => listed()?.autoUpdate).toBe(false);
     // Switching never moves the row.
-    expect((await row.boundingBox())?.height).toBe(before?.height);
+    expect(await height()).toBe(before);
 
     await commit("Two");
     await update.click();
