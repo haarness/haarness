@@ -367,7 +367,11 @@ fn history_mark(data: &Path) -> u64 {
     let newest = |directory: &Path| {
         ["haarness.db", "haarness.db-wal"]
             .iter()
-            .filter_map(|name| fs::metadata(directory.join(name)).and_then(|m| m.modified()).ok())
+            .filter_map(|name| {
+                fs::metadata(directory.join(name))
+                    .and_then(|m| m.modified())
+                    .ok()
+            })
             .filter_map(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|since| u64::try_from(since.as_nanos()).unwrap_or(u64::MAX))
             .max()
@@ -1286,7 +1290,9 @@ pub(crate) async fn upload(data: &Path, config_dir: &Path, trigger: Trigger) -> 
             Ok(Outcome::Nothing)
         }
         Ok(Some((days, linked))) => {
-            with_state(data, |state| record_sent(state, now, signed_in_as.as_deref()))?;
+            with_state(data, |state| {
+                record_sent(state, now, signed_in_as.as_deref())
+            })?;
             Ok(Outcome::Sent { days, linked })
         }
         Err(error) => {
@@ -2180,12 +2186,26 @@ mod tests {
         let (a, b) = (Some("a"), Some("b"));
         assert!(due(&State::default(), now, None, Schedule), "never sent");
         assert!(!due(&sent(now, 60, Some(SIGNED_OUT)), now, None, Schedule));
-        assert!(due(&sent(now, 6 * 60, Some(SIGNED_OUT)), now, None, Schedule));
+        assert!(due(
+            &sent(now, 6 * 60, Some(SIGNED_OUT)),
+            now,
+            None,
+            Schedule
+        ));
         for trigger in [Schedule, SignIn] {
-            assert!(due(&sent(now, 60, Some(SIGNED_OUT)), now, a, trigger), "signed in since");
-            assert!(!due(&sent(now, 60, a), now, a, trigger), "sent as this sign-in already");
+            assert!(
+                due(&sent(now, 60, Some(SIGNED_OUT)), now, a, trigger),
+                "signed in since"
+            );
+            assert!(
+                !due(&sent(now, 60, a), now, a, trigger),
+                "sent as this sign-in already"
+            );
             // Signed out and in again, perhaps as someone else.
-            assert!(due(&sent(now, 60, a), now, b, trigger), "signed in again since");
+            assert!(
+                due(&sent(now, 60, a), now, b, trigger),
+                "signed in again since"
+            );
         }
         assert!(due(&sent(now, 7 * 60, a), now, a, Schedule));
         // Signed out since: the next report waits its turn, without the account.
@@ -2228,9 +2248,17 @@ mod tests {
         assert_eq!((reports.get("a"), reports.get("b")), (Some(&1), Some(&1)));
         let hour = start + Duration::hours(1);
         assert!(due(&state, hour, Some("a"), Trigger::SignIn));
-        assert!(due(&state, hour, Some("c"), Trigger::Schedule), "not sent as c yet");
+        assert!(
+            due(&state, hour, Some("c"), Trigger::Schedule),
+            "not sent as c yet"
+        );
         // Six hours on, the next goes out as usual.
-        assert!(due(&state, start + Duration::hours(6), Some("a"), Trigger::Schedule));
+        assert!(due(
+            &state,
+            start + Duration::hours(6),
+            Some("a"),
+            Trigger::Schedule
+        ));
     }
 
     /// An install that cannot reach Cloud tries twice an hour, not at every
@@ -2245,11 +2273,34 @@ mod tests {
             ..state
         };
         let trigger = Trigger::Schedule;
-        assert!(!due(&failed(State::default(), 5), now, None, trigger), "never sent");
-        assert!(!due(&failed(sent(now, 7 * 60, Some(SIGNED_OUT)), 29), now, Some("a"), trigger));
-        assert!(!due(&failed(sent(now, 60, Some(SIGNED_OUT)), 5), now, Some("a"), trigger));
-        assert!(due(&failed(sent(now, 7 * 60, Some(SIGNED_OUT)), 30), now, None, trigger));
-        assert!(due(&failed(sent(now, 60, Some(SIGNED_OUT)), 5), now, Some("a"), Trigger::SignIn));
+        assert!(
+            !due(&failed(State::default(), 5), now, None, trigger),
+            "never sent"
+        );
+        assert!(!due(
+            &failed(sent(now, 7 * 60, Some(SIGNED_OUT)), 29),
+            now,
+            Some("a"),
+            trigger
+        ));
+        assert!(!due(
+            &failed(sent(now, 60, Some(SIGNED_OUT)), 5),
+            now,
+            Some("a"),
+            trigger
+        ));
+        assert!(due(
+            &failed(sent(now, 7 * 60, Some(SIGNED_OUT)), 30),
+            now,
+            None,
+            trigger
+        ));
+        assert!(due(
+            &failed(sent(now, 60, Some(SIGNED_OUT)), 5),
+            now,
+            Some("a"),
+            Trigger::SignIn
+        ));
         assert!(due(&failed(State::default(), 1), now, None, Trigger::Asked));
     }
 
@@ -2263,14 +2314,18 @@ mod tests {
             empty_history: Some(7),
             ..State::default()
         };
-        let skip = |state: &State, trigger, mark: u64| idle_since_empty(state, now, trigger, || mark);
+        let skip =
+            |state: &State, trigger, mark: u64| idle_since_empty(state, now, trigger, || mark);
         assert!(skip(&empty(5), Trigger::Schedule, 7));
         assert!(skip(&empty(5 * 60), Trigger::Schedule, 7));
         assert!(!skip(&empty(5), Trigger::Schedule, 8), "written since");
         assert!(!skip(&empty(6 * 60), Trigger::Schedule, 7), "six hours on");
         assert!(!skip(&empty(5), Trigger::SignIn, 7));
         assert!(!skip(&empty(5), Trigger::Asked, 7));
-        assert!(!skip(&State::default(), Trigger::Schedule, 0), "never empty");
+        assert!(
+            !skip(&State::default(), Trigger::Schedule, 0),
+            "never empty"
+        );
     }
 
     #[test]
@@ -2290,7 +2345,10 @@ mod tests {
         assert_eq!(first, 1_000_000_000_000);
         assert_eq!(history_mark(&directory), first, "reading changes nothing");
         set("haarness.db-wal", 2_000);
-        assert!(history_mark(&directory) > first, "a write in the log counts");
+        assert!(
+            history_mark(&directory) > first,
+            "a write in the log counts"
+        );
         let _ = fs::remove_dir_all(&directory);
     }
 
@@ -2320,9 +2378,12 @@ mod tests {
             let workspace = data.join("workspaces").join("w1");
             fs::create_dir_all(&workspace).unwrap();
             fs::write(workspace.join("haarness.db"), b"").unwrap();
-            assert!(!idle_since_empty(&read_state(&data), Utc::now(), Trigger::Schedule, || {
-                history_mark(&data)
-            }));
+            assert!(!idle_since_empty(
+                &read_state(&data),
+                Utc::now(),
+                Trigger::Schedule,
+                || { history_mark(&data) }
+            ));
         } else {
             // Turned off in this environment (HAARNESS_TELEMETRY, DO_NOT_TRACK).
             assert_eq!(outcome, Outcome::Off);
@@ -2346,7 +2407,9 @@ mod tests {
         {
             let database = rusqlite::Connection::open(workspace.join("haarness.db")).unwrap();
             database.pragma_update(None, "journal_mode", "WAL").unwrap();
-            database.execute_batch("CREATE TABLE notes (text TEXT)").unwrap();
+            database
+                .execute_batch("CREATE TABLE notes (text TEXT)")
+                .unwrap();
         }
         fs::File::options()
             .write(true)

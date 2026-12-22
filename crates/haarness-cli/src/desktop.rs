@@ -100,13 +100,8 @@ pub async fn run(
     }
     let (paths, trust) = match &request {
         Request::Connect => {
-            let current = super::register_workspace(
-                base_paths,
-                workspace,
-                chat_home_flag,
-                for_agent,
-                false,
-            )?;
+            let current =
+                super::register_workspace(base_paths, workspace, chat_home_flag, for_agent, false)?;
             let chat_home = current.chat_home;
             // Reopening a project in Desktop makes it visible to Remote
             // Control again if it had been hidden earlier.

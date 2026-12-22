@@ -616,7 +616,13 @@ async fn an_abandoned_sign_in_leaves_the_sign_in_named_as_it_was() {
     let server = tokio::spawn(async { axum::serve(listener, app).await.unwrap() });
     let client = Client::new(config.clone()).unwrap();
     let sign_in = || async {
-        client.begin_login(true).await.unwrap().finish().await.unwrap();
+        client
+            .begin_login(true)
+            .await
+            .unwrap()
+            .finish()
+            .await
+            .unwrap();
     };
 
     sign_in().await;
@@ -625,7 +631,11 @@ async fn an_abandoned_sign_in_leaves_the_sign_in_named_as_it_was() {
     drop(client.begin_login(false).await.unwrap());
     assert_eq!(config.sign_in_id("install").as_ref(), Some(&first));
     sign_in().await;
-    assert_ne!(config.sign_in_id("install").as_ref(), Some(&first), "signed in again");
+    assert_ne!(
+        config.sign_in_id("install").as_ref(),
+        Some(&first),
+        "signed in again"
+    );
     server.abort();
     std::fs::remove_dir_all(dir).unwrap();
 }

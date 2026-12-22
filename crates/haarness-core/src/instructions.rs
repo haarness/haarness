@@ -1447,9 +1447,10 @@ Line two  end
         )
         .unwrap();
         let mut budget = ImportBudget::default();
-        let loaded =
-            read_with_imports(&root.join("AGENTS.md"), &root, &mut budget, false, &|_| None)
-                .unwrap();
+        let loaded = read_with_imports(&root.join("AGENTS.md"), &root, &mut budget, false, &|_| {
+            None
+        })
+        .unwrap();
         assert!(!loaded.contains("SHOULD_NOT_LOAD"), "{loaded}");
         assert!(!loaded.contains("maintainer note"), "{loaded}");
         assert!(loaded.contains("VISIBLE_IMPORT"), "{loaded}");

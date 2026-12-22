@@ -459,7 +459,10 @@ fn agent_session_in_chat_home_cannot_create_projects_and_chat_subfolders_stay_hi
             "directory": "2026-12-08/chat-6532",
         })),
     );
-    assert!(status == 200 || status == 201, "create chat home thread: {status} {chat}");
+    assert!(
+        status == 200 || status == 201,
+        "create chat home thread: {status} {chat}"
+    );
     let chat_id = chat["id"].as_str().expect("chat id").to_owned();
     let chat_dir = PathBuf::from(chat["directory"].as_str().expect("chat dir"));
     assert!(chat_dir.is_dir());
@@ -585,7 +588,11 @@ env -u HAARNESS_SESSION_ID '{bin}' --data-dir '{isolated_data}' --workspace '{wf
         .display()
         .to_string();
     let registered = fixture.registry_paths();
-    assert_eq!(registered.len(), 2, "unexpected registrations: {registered:?}");
+    assert_eq!(
+        registered.len(),
+        2,
+        "unexpected registrations: {registered:?}"
+    );
     assert!(registered.contains(&canonical_home), "{registered:?}");
     assert!(registered.contains(&canonical_real), "{registered:?}");
 
@@ -1008,9 +1015,15 @@ echo "exit $?" >> '{out}/account-remote.txt'
         ("remote-disable.txt", "Only you can turn Remote Control"),
         ("remote-revoke.txt", "Only you can turn Remote Control"),
         ("remote-forget.txt", "Only you can turn Remote Control"),
-        ("auth-set.txt", "Only you can store or remove provider credentials"),
+        (
+            "auth-set.txt",
+            "Only you can store or remove provider credentials",
+        ),
         ("logout.txt", "Only you can sign out of Haarness"),
-        ("browser-setup.txt", "Only you can set up or remove Chrome integration"),
+        (
+            "browser-setup.txt",
+            "Only you can set up or remove Chrome integration",
+        ),
         ("account-remote.txt", "Only you can change Haarness account"),
     ] {
         let text = read(file);
