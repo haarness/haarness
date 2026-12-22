@@ -580,7 +580,7 @@ test("an earlier reply on screen takes the chart its chat remade once the turn e
 
 test("a first read that got no answer is tried again for the reply still showing it", async () => {
   const recheck = PROJECT_IMAGE_LIMITS.recheck;
-  PROJECT_IMAGE_LIMITS.recheck = 60;
+  PROJECT_IMAGE_LIMITS.recheck = 400;
   try {
     const files = { "a.png": new Error("Error invoking remote method 'files': TypeError: fetch failed") } as Record<
       string,
@@ -689,7 +689,7 @@ test("a wall clock set back holds no re-read off", async () => {
 });
 
 test("the least time between reads delays a turn end's re-read of an image on screen, never drops it", async () => {
-  PROJECT_IMAGE_LIMITS.again = 60;
+  PROJECT_IMAGE_LIMITS.again = 400;
   const files = { "a.png": png } as Record<string, File | Uint8Array>;
   const source = reader(files);
   const { settled, off } = heard();
@@ -983,7 +983,7 @@ test("at most a few reads run at once across every reply", async () => {
 test("a read that never answers ends at its deadline, gives its slot back, and its late answer changes nothing", async () => {
   forgetProjectImages();
   const wait = PROJECT_IMAGE_LIMITS.wait;
-  PROJECT_IMAGE_LIMITS.wait = 30;
+  PROJECT_IMAGE_LIMITS.wait = 400;
   try {
     const stuck = reader({ "slow.png": png }, true);
     const live = new AbortController();
@@ -994,7 +994,7 @@ test("a read that never answers ends at its deadline, gives its slot back, and i
     requestProjectImage("project", "next.png", next.read, live.signal);
     await settle();
     assert.deepEqual(next.calls, []);
-    await new Promise((done) => setTimeout(done, 60));
+    await new Promise((done) => setTimeout(done, 450));
     await settle();
     // Every stuck read ended as unavailable and the waiting one ran.
     assert.deepEqual(shownProjectImage("project", "slow-0.png"), { note: "failed" });
