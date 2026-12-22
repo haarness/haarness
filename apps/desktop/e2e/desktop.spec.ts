@@ -2190,6 +2190,15 @@ test("new-chat starting area is project-aware, centred with its message box, and
   await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
   await centred();
   await page.screenshot({ path: "test-results/new-chat-dark-theme.png" });
+  // Back to the system's appearance, which later tests switch between light and dark.
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  await selectValue(
+    settings.getByRole("combobox", { name: "Appearance", exact: true }),
+    "system",
+  );
+  await settings
+    .getByRole("button", { name: "Close settings", exact: true })
+    .click();
   await composer.fill("start-page-first-message");
   await page.getByRole("button", { name: "Send message", exact: true }).click();
   await expect(start).toHaveCount(0);
@@ -12764,8 +12773,8 @@ test("one remote server opens isolated projects with live events, files, termina
     await settings.getByRole("button", { name: "Add a custom endpoint", exact: true }).click();
     await settings.getByLabel("Provider ID", { exact: true }).fill("remote-manager-fixture");
     await settings.getByLabel("Display name", { exact: true }).fill("Remote manager fixture");
-    await settings.getByLabel("Endpoint URL (HTTPS or local HTTP)", { exact: true }).fill("http://127.0.0.1:1/v1");
-    await settings.getByLabel("Model IDs (comma separated)", { exact: true }).fill("fixture");
+    await settings.getByLabel("Base URL", { exact: true }).fill("http://127.0.0.1:1/v1");
+    await settings.getByLabel("Model IDs (optional)", { exact: true }).fill("fixture");
     await settings.getByRole("button", { name: "Save", exact: true }).click();
     await expect.poll(async () => (await scoped.providers()).some(provider => provider.id === "remote-manager-fixture")).toBe(true);
     await settings.getByRole("button", { name: "Back to list", exact: true }).click();
