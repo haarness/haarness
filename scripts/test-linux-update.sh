@@ -19,6 +19,8 @@ out=${1:-$(mktemp -d "${TMPDIR:-/tmp}/haarness-linux-update.XXXXXX")}
 service=${HAARNESS_RELEASE_SERVICE:-https://haarness.ai}
 channel=${CHANNEL:-stable}
 mkdir -p "$out"
+# The session's own user in the container writes here, whoever owns the folder on a Linux host.
+chmod 777 "$out"
 case "$(uname -m)" in arm64|aarch64) arch=arm64;; *) arch=x64;; esac
 rm -f "$out/payload.json"
 # Without FROM_VERSION: the previous release's AppImage for this architecture, as the service published it.
@@ -37,11 +39,15 @@ json.dump(versions[1], open(out + "/payload.json", "w"))
 print("current", versions[0]["version"], "- the update offered is", versions[1]["version"] + "'"'"'s file")
 ' "$arch" "$out"
 docker build -q --target desktop -t haarness-linux-update-test:24.04 "$here/linux-update" >/dev/null
+# Its output is filtered afterwards, not through a pipe: a pipe's status is the filter's, and hid a failed run.
+status=0
 docker run --rm --init --shm-size=1g \
   -e HAARNESS_RELEASE_SERVICE="$service" -e CHANNEL="$channel" -e FROM_VERSION="${FROM_VERSION:-}" \
   -v "$root/apps/desktop/node_modules:/work/node_modules:ro" \
   -v "$here/linux-update:/work/test:ro" \
   -v "$here/linux-desktop-session.sh:/work/linux-desktop-session.sh:ro" \
   -v "$out:/work/out" \
-  haarness-linux-update-test:24.04 /work/linux-desktop-session.sh /work/test/run.sh 2>&1 | grep -v 'dbus-run-session: ignoring'
+  haarness-linux-update-test:24.04 /work/linux-desktop-session.sh /work/test/run.sh > "$out/session.log" 2>&1 || status=$?
+grep -v 'dbus-run-session: ignoring' "$out/session.log" || true
 echo "Screenshots and requests: $out"
+exit "$status"
