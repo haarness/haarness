@@ -2599,10 +2599,7 @@ pub(crate) mod tests {
                 json!({"type":"message_delta","delta":{"stop_reason":stop},"usage":{"output_tokens":9}}),
                 json!({"type":"message_stop"}),
             ];
-            let stream = events
-                .iter()
-                .map(|event| format!("data: {event}\n\n"))
-                .collect();
+            let stream = events.map(|event| format!("data: {event}\n\n")).concat();
             ([(CONTENT_TYPE, "text/event-stream")], stream)
         }
         let state = FixtureState::default();
