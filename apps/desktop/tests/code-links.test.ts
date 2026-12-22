@@ -1,4 +1,4 @@
-import test, { afterEach, beforeEach } from "node:test";
+import test, { afterEach, beforeEach, mock } from "node:test";
 import assert from "node:assert/strict";
 import {
   CODE_LINK,
@@ -19,20 +19,38 @@ const root = "/Users/me/work/app";
 const LIMITS = { ...CODE_LINK_LIMITS };
 // The reply each test draws, gone when the test ends, so no listing outlives it.
 let reply = new AbortController();
+// The clock and timers these tests run on: their limits are some tens of
+// milliseconds, less than a real timer can be late by on a busy computer or on
+// Windows, whose timers come every 16 ms.
+let now = 0;
 beforeEach(() => {
+  mock.timers.enable({ apis: ["setTimeout"] });
+  mock.method(performance, "now", () => now);
   reply = new AbortController();
   // The connections these tests list through are up.
   for (const connection of ["p", "q", "c1", "c2"]) codeLinksConnection(connection, true);
   // A listing held past its test ends unanswered soon after.
   CODE_LINK_LIMITS.wait = 300;
 });
-afterEach(() => {
+afterEach(async () => {
   reply.abort();
   forgetCodeLinks();
+  // Listings still held run out of time.
+  await sleep(300);
   Object.assign(CODE_LINK_LIMITS, LIMITS);
+  mock.timers.reset();
+  mock.restoreAll();
 });
-const settle = () => new Promise((done) => setTimeout(done, 0));
-const sleep = (ms: number) => new Promise((done) => setTimeout(done, ms));
+/** What is already due runs, and all it leads to at once; no time passes. */
+const settle = () => new Promise((done) => setImmediate(done));
+/** `ms` milliseconds pass, one at a time, each with all it leads to. */
+const sleep = async (ms: number) => {
+  for (let passed = 0; passed < ms; passed++) {
+    now++;
+    mock.timers.tick(1);
+    await settle();
+  }
+};
 
 test("inline code that reads as a path in the project names its file and line", () => {
   for (const [code, path, line] of [
