@@ -137,7 +137,7 @@ def outputs():
             )
             # These existing mutations originally accepted options in the query slot.
             # Preserve that call shape while adding the account query, including body+options.
-            for method, query_type in [("billingPortal", "BillingPortalQuery"), ("cancelSubscription", "CancelSubscriptionQuery"), ("resumeSubscription", "ResumeSubscriptionQuery"), ("patchWallet", "PatchWalletQuery")]:
+            for method, query_type in [("billingPortal", "BillingPortalQuery"), ("cancelSubscription", "CancelSubscriptionQuery"), ("resumeSubscription", "ResumeSubscriptionQuery"), ("patchWallet", "PatchWalletQuery"), ("createBudget", "CreateBudgetQuery"), ("deleteBudget", "DeleteBudgetQuery")]:
                 pattern = rf"(  {method}\([^\n]*?)query: T\.{query_type} = \{{\}}, options: RequestOptions = \{{\}}(\): Promise<[^\n]+\{{\n)"
                 replacement = rf"\1query: T.{query_type} | RequestOptions = {{}}, options: RequestOptions = {{}}\2    if ('signal' in query || 'headers' in query || 'timeoutMs' in query) {{ options = {{ ...query, ...options }}; query = {{}}; }}\n"
                 content = re.sub(pattern, replacement, content)

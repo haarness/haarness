@@ -309,6 +309,9 @@
     "response": {
       "$ref": "#/components/schemas/BudgetDto"
     },
+    "query": {
+      "$ref": "#/components/schemas/CreateBudgetQuery"
+    },
     "contentType": "application/json",
     "body": {
       "$ref": "#/components/schemas/CreateBudgetRequest"
@@ -323,6 +326,9 @@
     ],
     "response": {
       "type": "null"
+    },
+    "query": {
+      "$ref": "#/components/schemas/DeleteBudgetQuery"
     }
   },
   {
@@ -618,6 +624,19 @@
     "stream": "websocket"
   },
   {
+    "name": "install_link",
+    "method": "POST",
+    "path": "/api/v1/install-link",
+    "pathParams": [],
+    "response": {
+      "$ref": "#/components/schemas/InstallLinkResponse"
+    },
+    "contentType": "application/json",
+    "body": {
+      "$ref": "#/components/schemas/InstallLinkRequest"
+    }
+  },
+  {
     "name": "accept_invitation",
     "method": "POST",
     "path": "/api/v1/invitations/accept",
@@ -654,6 +673,18 @@
     "binaryBody": true
   },
   {
+    "name": "browse_resources",
+    "method": "GET",
+    "path": "/api/v1/marketplace/browse",
+    "pathParams": [],
+    "response": {
+      "$ref": "#/components/schemas/MarketplaceBrowseDto"
+    },
+    "query": {
+      "$ref": "#/components/schemas/BrowseResourcesQuery"
+    }
+  },
+  {
     "name": "list_collections",
     "method": "GET",
     "path": "/api/v1/marketplace/collections",
@@ -680,6 +711,22 @@
     }
   },
   {
+    "name": "create_deploy_key",
+    "method": "POST",
+    "path": "/api/v1/marketplace/deploy-keys",
+    "pathParams": [],
+    "response": {
+      "$ref": "#/components/schemas/DeployKeyDto"
+    },
+    "query": {
+      "$ref": "#/components/schemas/CreateDeployKeyQuery"
+    },
+    "contentType": "application/json",
+    "body": {
+      "$ref": "#/components/schemas/CreateDeployKeyRequest"
+    }
+  },
+  {
     "name": "get_publisher",
     "method": "GET",
     "path": "/api/v1/marketplace/publishers/{slug}",
@@ -691,6 +738,19 @@
     },
     "query": {
       "$ref": "#/components/schemas/GetPublisherQuery"
+    }
+  },
+  {
+    "name": "get_publisher_resource",
+    "method": "GET",
+    "path": "/api/v1/marketplace/publishers/{slug}/{kind}/{resource}",
+    "pathParams": [
+      "slug",
+      "kind",
+      "resource"
+    ],
+    "response": {
+      "$ref": "#/components/schemas/ResourceDetailDto"
     }
   },
   {
@@ -737,6 +797,63 @@
     "binaryResponse": true
   },
   {
+    "name": "set_resource_icon",
+    "method": "PUT",
+    "path": "/api/v1/marketplace/resources/{id}/icon",
+    "pathParams": [
+      "id"
+    ],
+    "response": {
+      "$ref": "#/components/schemas/ResourceIconDto"
+    },
+    "query": {
+      "$ref": "#/components/schemas/SetResourceIconQuery"
+    },
+    "contentType": "image/jpeg",
+    "body": {
+      "$ref": "#/components/schemas/SetResourceIconBody"
+    }
+  },
+  {
+    "name": "remove_resource_icon",
+    "method": "DELETE",
+    "path": "/api/v1/marketplace/resources/{id}/icon",
+    "pathParams": [
+      "id"
+    ],
+    "response": {
+      "type": "null"
+    },
+    "query": {
+      "$ref": "#/components/schemas/RemoveResourceIconQuery"
+    }
+  },
+  {
+    "name": "get_resource_icon",
+    "method": "GET",
+    "path": "/api/v1/marketplace/resources/{id}/icon/{sha256}",
+    "pathParams": [
+      "id",
+      "sha256"
+    ],
+    "response": {
+      "anyOf": [
+        {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          }
+        },
+        {
+          "$ref": "#/components/schemas/HttpRedirect"
+        }
+      ]
+    },
+    "redirectResponse": true
+  },
+  {
     "name": "install_manifest",
     "method": "GET",
     "path": "/api/v1/marketplace/resources/{id}/install-manifest",
@@ -748,6 +865,38 @@
     },
     "query": {
       "$ref": "#/components/schemas/InstallManifestQuery"
+    }
+  },
+  {
+    "name": "update_resource_source",
+    "method": "PATCH",
+    "path": "/api/v1/marketplace/resources/{id}/source",
+    "pathParams": [
+      "id"
+    ],
+    "response": {
+      "$ref": "#/components/schemas/ResourceSourceDto"
+    },
+    "query": {
+      "$ref": "#/components/schemas/UpdateResourceSourceQuery"
+    },
+    "contentType": "application/json",
+    "body": {
+      "$ref": "#/components/schemas/UpdateSourceRequest"
+    }
+  },
+  {
+    "name": "sync_resource_source",
+    "method": "POST",
+    "path": "/api/v1/marketplace/resources/{id}/source/sync",
+    "pathParams": [
+      "id"
+    ],
+    "response": {
+      "$ref": "#/components/schemas/ResourceSourceDto"
+    },
+    "query": {
+      "$ref": "#/components/schemas/SyncResourceSourceQuery"
     }
   },
   {
@@ -1219,6 +1368,21 @@
       }
     },
     "binaryResponse": true
+  },
+  {
+    "name": "counted_release_download",
+    "method": "GET",
+    "path": "/api/v1/releases/download/{id}",
+    "pathParams": [
+      "id"
+    ],
+    "response": {
+      "$ref": "#/components/schemas/HttpRedirect"
+    },
+    "query": {
+      "$ref": "#/components/schemas/CountedReleaseDownloadQuery"
+    },
+    "redirectResponse": true
   },
   {
     "name": "release_history",
@@ -1705,6 +1869,15 @@
     }
   },
   {
+    "name": "visitor",
+    "method": "GET",
+    "path": "/api/v1/visitor",
+    "pathParams": [],
+    "response": {
+      "$ref": "#/components/schemas/VisitorResponse"
+    }
+  },
+  {
     "name": "list_workspaces",
     "method": "GET",
     "path": "/api/v1/workspaces",
@@ -2177,6 +2350,26 @@
     }
   },
   {
+    "name": "release_install_router_ps1",
+    "method": "GET",
+    "path": "/install-router.ps1",
+    "pathParams": [],
+    "response": {
+      "type": "string"
+    },
+    "textResponse": true
+  },
+  {
+    "name": "release_install_router_sh",
+    "method": "GET",
+    "path": "/install-router.sh",
+    "pathParams": [],
+    "response": {
+      "type": "string"
+    },
+    "textResponse": true
+  },
+  {
     "name": "release_install_ps1",
     "method": "GET",
     "path": "/install.ps1",
@@ -2268,6 +2461,30 @@
     "contentType": "application/json",
     "body": {
       "$ref": "#/components/schemas/ResolveAiOutputReportRequest"
+    }
+  },
+  {
+    "name": "internal_usage_failures",
+    "method": "GET",
+    "path": "/internal/ops/telemetry/failures",
+    "pathParams": [],
+    "response": {
+      "$ref": "#/components/schemas/UsageFailuresResponse"
+    },
+    "query": {
+      "$ref": "#/components/schemas/InternalUsageFailuresQuery"
+    }
+  },
+  {
+    "name": "internal_usage_tool_errors",
+    "method": "GET",
+    "path": "/internal/ops/telemetry/tool-errors",
+    "pathParams": [],
+    "response": {
+      "$ref": "#/components/schemas/UsageToolErrorsResponse"
+    },
+    "query": {
+      "$ref": "#/components/schemas/InternalUsageToolErrorsQuery"
     }
   },
   {
@@ -2420,6 +2637,20 @@
     "contentType": "application/json",
     "body": {
       "$ref": "#/components/schemas/ConsentDecisionRequest"
+    },
+    "redirectResponse": true
+  },
+  {
+    "name": "oauth_authorize_switch",
+    "method": "POST",
+    "path": "/oauth/authorize/switch",
+    "pathParams": [],
+    "response": {
+      "$ref": "#/components/schemas/HttpRedirect"
+    },
+    "contentType": "application/json",
+    "body": {
+      "$ref": "#/components/schemas/ConsentSwitchRequest"
     },
     "redirectResponse": true
   },

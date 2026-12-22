@@ -53,16 +53,25 @@
 | `list_devices` | `listDevices` | `GET /api/v1/devices` |
 | `revoke_device` | `revokeDevice` | `DELETE /api/v1/devices/{id}` |
 | `entity_events` | `entityEvents` | `GET /api/v1/events` |
+| `install_link` | `installLink` | `POST /api/v1/install-link` |
 | `accept_invitation` | `acceptInvitation` | `POST /api/v1/invitations/accept` |
 | `api_key_context` | `apiKeyContext` | `GET /api/v1/key` |
 | `upload_artifact` | `uploadArtifact` | `POST /api/v1/marketplace/artifacts` |
+| `browse_resources` | `browseResources` | `GET /api/v1/marketplace/browse` |
 | `list_collections` | `listCollections` | `GET /api/v1/marketplace/collections` |
 | `get_collection` | `getCollection` | `GET /api/v1/marketplace/collections/{slug}` |
+| `create_deploy_key` | `createDeployKey` | `POST /api/v1/marketplace/deploy-keys` |
 | `get_publisher` | `getPublisher` | `GET /api/v1/marketplace/publishers/{slug}` |
+| `get_publisher_resource` | `getPublisherResource` | `GET /api/v1/marketplace/publishers/{slug}/{kind}/{resource}` |
 | `list_resources` | `listResources` | `GET /api/v1/marketplace/resources` |
 | `get_resource` | `getResource` | `GET /api/v1/marketplace/resources/{id}` |
 | `download_marketplace_artifact` | `downloadMarketplaceArtifact` | `GET /api/v1/marketplace/resources/{id}/artifact` |
+| `set_resource_icon` | `setResourceIcon` | `PUT /api/v1/marketplace/resources/{id}/icon` |
+| `remove_resource_icon` | `removeResourceIcon` | `DELETE /api/v1/marketplace/resources/{id}/icon` |
+| `get_resource_icon` | `getResourceIcon` | `GET /api/v1/marketplace/resources/{id}/icon/{sha256}` |
 | `install_manifest` | `installManifest` | `GET /api/v1/marketplace/resources/{id}/install-manifest` |
+| `update_resource_source` | `updateResourceSource` | `PATCH /api/v1/marketplace/resources/{id}/source` |
+| `sync_resource_source` | `syncResourceSource` | `POST /api/v1/marketplace/resources/{id}/source/sync` |
 | `list_resource_versions` | `listResourceVersions` | `GET /api/v1/marketplace/resources/{id}/versions` |
 | `create_submission` | `createSubmission` | `POST /api/v1/marketplace/submissions` |
 | `get_submission` | `getSubmission` | `GET /api/v1/marketplace/submissions/{id}` |
@@ -102,6 +111,7 @@
 | `update_push_preferences` | `updatePushPreferences` | `PATCH /api/v1/push/preferences` |
 | `current_release` | `currentRelease` | `GET /api/v1/releases` |
 | `download_release_artifact` | `downloadReleaseArtifact` | `GET /api/v1/releases/artifacts/{id}` |
+| `counted_release_download` | `countedReleaseDownload` | `GET /api/v1/releases/download/{id}` |
 | `release_history` | `releaseHistory` | `GET /api/v1/releases/history` |
 | `chrome_extension_updates` | `chromeExtensionUpdates` | `GET /api/v1/releases/{channel}/chrome-extension/updates.xml` |
 | `product_release` | `productRelease` | `GET /api/v1/releases/{channel}/{product}` |
@@ -141,6 +151,7 @@
 | `cloud_schedule_runs` | `cloudScheduleRuns` | `GET /api/v1/schedules/{id}/runs` |
 | `usage_summary` | `usageSummary` | `GET /api/v1/telemetry/usage` |
 | `report_usage` | `reportUsage` | `POST /api/v1/telemetry/usage` |
+| `visitor` | `visitor` | `GET /api/v1/visitor` |
 | `list_workspaces` | `listWorkspaces` | `GET /api/v1/workspaces` |
 | `create_workspace` | `createWorkspace` | `POST /api/v1/workspaces` |
 | `workspace_options` | `workspaceOptions` | `GET /api/v1/workspaces/options` |
@@ -182,6 +193,8 @@
 | `passkey_sign_in_options` | `passkeySignInOptions` | `POST /auth/passkey/options` |
 | `device_page` | `devicePage` | `GET /device` |
 | `healthz` | `healthz` | `GET /healthz` |
+| `release_install_router_ps1` | `releaseInstallRouterPs1` | `GET /install-router.ps1` |
+| `release_install_router_sh` | `releaseInstallRouterSh` | `GET /install-router.sh` |
 | `release_install_ps1` | `releaseInstallPs1` | `GET /install.ps1` |
 | `release_install_sh` | `releaseInstallSh` | `GET /install.sh` |
 | `internal_dead_jobs` | `internalDeadJobs` | `GET /internal/ops/jobs/dead` |
@@ -190,6 +203,8 @@
 | `internal_review_version` | `internalReviewVersion` | `POST /internal/ops/marketplace/versions/{id}/review` |
 | `internal_ai_output_reports` | `internalAiOutputReports` | `GET /internal/ops/reports/ai-output` |
 | `internal_resolve_ai_output_report` | `internalResolveAiOutputReport` | `POST /internal/ops/reports/ai-output/{id}/resolve` |
+| `internal_usage_failures` | `internalUsageFailures` | `GET /internal/ops/telemetry/failures` |
+| `internal_usage_tool_errors` | `internalUsageToolErrors` | `GET /internal/ops/telemetry/tool-errors` |
 | `internal_usage_summary` | `internalUsageSummary` | `GET /internal/ops/telemetry/usage` |
 | `internal_mfa_reset` | `internalMfaReset` | `POST /internal/ops/users/{id}/mfa/reset` |
 | `publish_release` | `publishRelease` | `POST /internal/releases` |
@@ -201,6 +216,7 @@
 | `internal_grant` | `internalGrant` | `POST /internal/test/grant` |
 | `oauth_authorize_get` | `oauthAuthorizeGet` | `GET /oauth/authorize` |
 | `oauth_authorize_post` | `oauthAuthorizePost` | `POST /oauth/authorize` |
+| `oauth_authorize_switch` | `oauthAuthorizeSwitch` | `POST /oauth/authorize/switch` |
 | `oauth_device_authorization` | `oauthDeviceAuthorization` | `POST /oauth/device_authorization` |
 | `oauth_revoke` | `oauthRevoke` | `POST /oauth/revoke` |
 | `oauth_token` | `oauthToken` | `POST /oauth/token` |

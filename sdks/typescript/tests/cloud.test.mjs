@@ -18,8 +18,9 @@ test("billing account queries retain the original request-options call shape", a
     seen.push({url:new URL(url), headers:init.headers});
     return new Response("{}");
   }});
-  for (const method of ["billingPortal", "cancelSubscription", "resumeSubscription", "patchWallet"]) {
-    const body = method === "patchWallet" ? [{overageOptIn:true}] : [];
+  const bodies = {patchWallet:[{overageOptIn:true}], createBudget:[{limitUsd:"5"}], deleteBudget:["budget-1"]};
+  for (const method of ["billingPortal", "cancelSubscription", "resumeSubscription", "patchWallet", "createBudget", "deleteBudget"]) {
+    const body = bodies[method] ?? [];
     await client[method](...body, {headers:{"x-proof":"legacy"}});
     assert.equal(seen.at(-1).headers["x-proof"], "legacy");
     assert.equal(seen.at(-1).url.search, "");

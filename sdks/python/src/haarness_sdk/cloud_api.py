@@ -99,13 +99,13 @@ class CloudApi(Transport):
         """GET /api/v1/billing/budgets."""
         return cast("T.Items_BudgetDto", self.request('GET', f'/api/v1/billing/budgets', query=query, binary_body=False, binary_response=False, options=options))
 
-    def create_budget(self, body: T.CreateBudgetRequest, *, options: RequestOptions | None = None) -> T.BudgetDto:
+    def create_budget(self, body: T.CreateBudgetRequest, query: T.CreateBudgetQuery | None = None, *, options: RequestOptions | None = None) -> T.BudgetDto:
         """POST /api/v1/billing/budgets."""
-        return cast("T.BudgetDto", self.request('POST', f'/api/v1/billing/budgets', body=body, content_type='application/json', binary_body=False, binary_response=False, options=options))
+        return cast("T.BudgetDto", self.request('POST', f'/api/v1/billing/budgets', body=body, query=query, content_type='application/json', binary_body=False, binary_response=False, options=options))
 
-    def delete_budget(self, id: str, *, options: RequestOptions | None = None) -> None:
+    def delete_budget(self, id: str, query: T.DeleteBudgetQuery | None = None, *, options: RequestOptions | None = None) -> None:
         """DELETE /api/v1/billing/budgets/{id}."""
-        return cast("None", self.request('DELETE', f'/api/v1/billing/budgets/{self.segment(id)}', binary_body=False, binary_response=False, options=options))
+        return cast("None", self.request('DELETE', f'/api/v1/billing/budgets/{self.segment(id)}', query=query, binary_body=False, binary_response=False, options=options))
 
     def billing_checkout(self, body: T.CheckoutRequest, *, options: RequestOptions | None = None) -> T.CheckoutResponse:
         """POST /api/v1/billing/checkout."""
@@ -203,6 +203,10 @@ class CloudApi(Transport):
         """DELETE /api/v1/devices/{id}."""
         return cast("None", self.request('DELETE', f'/api/v1/devices/{self.segment(id)}', binary_body=False, binary_response=False, options=options))
 
+    def install_link(self, body: T.InstallLinkRequest, *, options: RequestOptions | None = None) -> T.InstallLinkResponse:
+        """POST /api/v1/install-link."""
+        return cast("T.InstallLinkResponse", self.request('POST', f'/api/v1/install-link', body=body, content_type='application/json', binary_body=False, binary_response=False, options=options))
+
     def accept_invitation(self, body: T.AcceptInvitationRequest, *, options: RequestOptions | None = None) -> T.AccountDto:
         """POST /api/v1/invitations/accept."""
         return cast("T.AccountDto", self.request('POST', f'/api/v1/invitations/accept', body=body, content_type='application/json', binary_body=False, binary_response=False, options=options))
@@ -215,6 +219,10 @@ class CloudApi(Transport):
         """POST /api/v1/marketplace/artifacts."""
         return cast("T.UploadArtifactResponse", self.request('POST', f'/api/v1/marketplace/artifacts', body=body, query=query, content_type='application/zip', binary_body=True, binary_response=False, options=options))
 
+    def browse_resources(self, query: T.BrowseResourcesQuery | None = None, *, options: RequestOptions | None = None) -> T.MarketplaceBrowseDto:
+        """GET /api/v1/marketplace/browse."""
+        return cast("T.MarketplaceBrowseDto", self.request('GET', f'/api/v1/marketplace/browse', query=query, binary_body=False, binary_response=False, options=options))
+
     def list_collections(self, query: T.ListCollectionsQuery | None = None, *, options: RequestOptions | None = None) -> T.Page_CollectionRefDto:
         """GET /api/v1/marketplace/collections."""
         return cast("T.Page_CollectionRefDto", self.request('GET', f'/api/v1/marketplace/collections', query=query, binary_body=False, binary_response=False, options=options))
@@ -223,9 +231,17 @@ class CloudApi(Transport):
         """GET /api/v1/marketplace/collections/{slug}."""
         return cast("T.CollectionDto", self.request('GET', f'/api/v1/marketplace/collections/{self.segment(slug)}', query=query, binary_body=False, binary_response=False, options=options))
 
+    def create_deploy_key(self, body: T.CreateDeployKeyRequest, query: T.CreateDeployKeyQuery | None = None, *, options: RequestOptions | None = None) -> T.DeployKeyDto:
+        """POST /api/v1/marketplace/deploy-keys."""
+        return cast("T.DeployKeyDto", self.request('POST', f'/api/v1/marketplace/deploy-keys', body=body, query=query, content_type='application/json', binary_body=False, binary_response=False, options=options))
+
     def get_publisher(self, slug: str, query: T.GetPublisherQuery | None = None, *, options: RequestOptions | None = None) -> T.PublisherPageDto:
         """GET /api/v1/marketplace/publishers/{slug}."""
         return cast("T.PublisherPageDto", self.request('GET', f'/api/v1/marketplace/publishers/{self.segment(slug)}', query=query, binary_body=False, binary_response=False, options=options))
+
+    def get_publisher_resource(self, slug: str, kind: str, resource: str, *, options: RequestOptions | None = None) -> T.ResourceDetailDto:
+        """GET /api/v1/marketplace/publishers/{slug}/{kind}/{resource}."""
+        return cast("T.ResourceDetailDto", self.request('GET', f'/api/v1/marketplace/publishers/{self.segment(slug)}/{self.segment(kind)}/{self.segment(resource)}', binary_body=False, binary_response=False, options=options))
 
     def list_resources(self, query: T.ListResourcesQuery | None = None, *, options: RequestOptions | None = None) -> T.Page_ResourceSummaryDto:
         """GET /api/v1/marketplace/resources."""
@@ -239,9 +255,29 @@ class CloudApi(Transport):
         """GET /api/v1/marketplace/resources/{id}/artifact."""
         return cast("bytes", self.request('GET', f'/api/v1/marketplace/resources/{self.segment(id)}/artifact', query=query, binary_body=False, binary_response=True, options=options))
 
+    def set_resource_icon(self, id: str, body: T.SetResourceIconBody, query: T.SetResourceIconQuery | None = None, *, options: RequestOptions | None = None) -> T.ResourceIconDto:
+        """PUT /api/v1/marketplace/resources/{id}/icon."""
+        return cast("T.ResourceIconDto", self.request('PUT', f'/api/v1/marketplace/resources/{self.segment(id)}/icon', body=body, query=query, content_type='image/jpeg', binary_body=False, binary_response=False, options=options))
+
+    def remove_resource_icon(self, id: str, query: T.RemoveResourceIconQuery | None = None, *, options: RequestOptions | None = None) -> None:
+        """DELETE /api/v1/marketplace/resources/{id}/icon."""
+        return cast("None", self.request('DELETE', f'/api/v1/marketplace/resources/{self.segment(id)}/icon', query=query, binary_body=False, binary_response=False, options=options))
+
+    def get_resource_icon(self, id: str, sha256: str, *, options: RequestOptions | None = None) -> Union[list[int], T.HttpRedirect]:
+        """GET /api/v1/marketplace/resources/{id}/icon/{sha256}."""
+        return cast("Union[list[int], T.HttpRedirect]", self.request('GET', f'/api/v1/marketplace/resources/{self.segment(id)}/icon/{self.segment(sha256)}', redirect_response=True, binary_body=False, binary_response=False, options=options))
+
     def install_manifest(self, id: str, query: T.InstallManifestQuery | None = None, *, options: RequestOptions | None = None) -> T.InstallManifestDto:
         """GET /api/v1/marketplace/resources/{id}/install-manifest."""
         return cast("T.InstallManifestDto", self.request('GET', f'/api/v1/marketplace/resources/{self.segment(id)}/install-manifest', query=query, binary_body=False, binary_response=False, options=options))
+
+    def update_resource_source(self, id: str, body: T.UpdateSourceRequest, query: T.UpdateResourceSourceQuery | None = None, *, options: RequestOptions | None = None) -> T.ResourceSourceDto:
+        """PATCH /api/v1/marketplace/resources/{id}/source."""
+        return cast("T.ResourceSourceDto", self.request('PATCH', f'/api/v1/marketplace/resources/{self.segment(id)}/source', body=body, query=query, content_type='application/json', binary_body=False, binary_response=False, options=options))
+
+    def sync_resource_source(self, id: str, query: T.SyncResourceSourceQuery | None = None, *, options: RequestOptions | None = None) -> T.ResourceSourceDto:
+        """POST /api/v1/marketplace/resources/{id}/source/sync."""
+        return cast("T.ResourceSourceDto", self.request('POST', f'/api/v1/marketplace/resources/{self.segment(id)}/source/sync', query=query, binary_body=False, binary_response=False, options=options))
 
     def list_resource_versions(self, id: str, *, options: RequestOptions | None = None) -> T.Items_VersionSummaryDto:
         """GET /api/v1/marketplace/resources/{id}/versions."""
@@ -399,6 +435,10 @@ class CloudApi(Transport):
         """GET /api/v1/releases/artifacts/{id}."""
         return cast("bytes", self.request('GET', f'/api/v1/releases/artifacts/{self.segment(id)}', binary_body=False, binary_response=True, options=options))
 
+    def counted_release_download(self, id: str, query: T.CountedReleaseDownloadQuery | None = None, *, options: RequestOptions | None = None) -> T.HttpRedirect:
+        """GET /api/v1/releases/download/{id}."""
+        return cast("T.HttpRedirect", self.request('GET', f'/api/v1/releases/download/{self.segment(id)}', query=query, redirect_response=True, binary_body=False, binary_response=False, options=options))
+
     def release_history(self, query: T.ReleaseHistoryQuery | None = None, *, options: RequestOptions | None = None) -> list[T.ReleasePublication]:
         """GET /api/v1/releases/history."""
         return cast("list[T.ReleasePublication]", self.request('GET', f'/api/v1/releases/history', query=query, binary_body=False, binary_response=False, options=options))
@@ -542,6 +582,10 @@ class CloudApi(Transport):
     def report_usage(self, body: T.UsageReportRequest, *, options: RequestOptions | None = None) -> T.UsageReportResponse:
         """POST /api/v1/telemetry/usage."""
         return cast("T.UsageReportResponse", self.request('POST', f'/api/v1/telemetry/usage', body=body, content_type='application/json', binary_body=False, binary_response=False, options=options))
+
+    def visitor(self, *, options: RequestOptions | None = None) -> T.VisitorResponse:
+        """GET /api/v1/visitor."""
+        return cast("T.VisitorResponse", self.request('GET', f'/api/v1/visitor', binary_body=False, binary_response=False, options=options))
 
     def list_workspaces(self, query: T.ListWorkspacesQuery | None = None, *, options: RequestOptions | None = None) -> T.Page_WorkspaceDto:
         """GET /api/v1/workspaces."""
@@ -707,6 +751,14 @@ class CloudApi(Transport):
         """GET /healthz."""
         return cast("T.HealthResponse", self.request('GET', f'/healthz', binary_body=False, binary_response=False, options=options))
 
+    def release_install_router_ps1(self, *, options: RequestOptions | None = None) -> str:
+        """GET /install-router.ps1."""
+        return cast("str", self.request('GET', f'/install-router.ps1', text_response=True, binary_body=False, binary_response=False, options=options))
+
+    def release_install_router_sh(self, *, options: RequestOptions | None = None) -> str:
+        """GET /install-router.sh."""
+        return cast("str", self.request('GET', f'/install-router.sh', text_response=True, binary_body=False, binary_response=False, options=options))
+
     def release_install_ps1(self, *, options: RequestOptions | None = None) -> str:
         """GET /install.ps1."""
         return cast("str", self.request('GET', f'/install.ps1', text_response=True, binary_body=False, binary_response=False, options=options))
@@ -738,6 +790,14 @@ class CloudApi(Transport):
     def internal_resolve_ai_output_report(self, id: str, body: T.ResolveAiOutputReportRequest, *, options: RequestOptions | None = None) -> T.AiOutputReportOpsDto:
         """POST /internal/ops/reports/ai-output/{id}/resolve."""
         return cast("T.AiOutputReportOpsDto", self.request('POST', f'/internal/ops/reports/ai-output/{self.segment(id)}/resolve', body=body, content_type='application/json', binary_body=False, binary_response=False, options=options))
+
+    def internal_usage_failures(self, query: T.InternalUsageFailuresQuery | None = None, *, options: RequestOptions | None = None) -> T.UsageFailuresResponse:
+        """GET /internal/ops/telemetry/failures."""
+        return cast("T.UsageFailuresResponse", self.request('GET', f'/internal/ops/telemetry/failures', query=query, binary_body=False, binary_response=False, options=options))
+
+    def internal_usage_tool_errors(self, query: T.InternalUsageToolErrorsQuery | None = None, *, options: RequestOptions | None = None) -> T.UsageToolErrorsResponse:
+        """GET /internal/ops/telemetry/tool-errors."""
+        return cast("T.UsageToolErrorsResponse", self.request('GET', f'/internal/ops/telemetry/tool-errors', query=query, binary_body=False, binary_response=False, options=options))
 
     def internal_usage_summary(self, query: T.InternalUsageSummaryQuery | None = None, *, options: RequestOptions | None = None) -> T.UsageOpsResponse:
         """GET /internal/ops/telemetry/usage."""
@@ -782,6 +842,10 @@ class CloudApi(Transport):
     def oauth_authorize_post(self, body: T.ConsentDecisionRequest, *, options: RequestOptions | None = None) -> Union[T.ConsentDecisionResponse, T.HttpRedirect]:
         """POST /oauth/authorize."""
         return cast("Union[T.ConsentDecisionResponse, T.HttpRedirect]", self.request('POST', f'/oauth/authorize', body=body, content_type='application/json', redirect_response=True, binary_body=False, binary_response=False, options=options))
+
+    def oauth_authorize_switch(self, body: T.ConsentSwitchRequest, *, options: RequestOptions | None = None) -> T.HttpRedirect:
+        """POST /oauth/authorize/switch."""
+        return cast("T.HttpRedirect", self.request('POST', f'/oauth/authorize/switch', body=body, content_type='application/json', redirect_response=True, binary_body=False, binary_response=False, options=options))
 
     def oauth_device_authorization(self, body: T.OauthDeviceAuthorizationBody, *, options: RequestOptions | None = None) -> T.DeviceAuthorizationResponse:
         """POST /oauth/device_authorization."""
@@ -904,13 +968,13 @@ class AsyncCloudApi(AsyncTransport):
         """GET /api/v1/billing/budgets."""
         return cast("T.Items_BudgetDto", await self.request('GET', f'/api/v1/billing/budgets', query=query, binary_body=False, binary_response=False, options=options))
 
-    async def create_budget(self, body: T.CreateBudgetRequest, *, options: RequestOptions | None = None) -> T.BudgetDto:
+    async def create_budget(self, body: T.CreateBudgetRequest, query: T.CreateBudgetQuery | None = None, *, options: RequestOptions | None = None) -> T.BudgetDto:
         """POST /api/v1/billing/budgets."""
-        return cast("T.BudgetDto", await self.request('POST', f'/api/v1/billing/budgets', body=body, content_type='application/json', binary_body=False, binary_response=False, options=options))
+        return cast("T.BudgetDto", await self.request('POST', f'/api/v1/billing/budgets', body=body, query=query, content_type='application/json', binary_body=False, binary_response=False, options=options))
 
-    async def delete_budget(self, id: str, *, options: RequestOptions | None = None) -> None:
+    async def delete_budget(self, id: str, query: T.DeleteBudgetQuery | None = None, *, options: RequestOptions | None = None) -> None:
         """DELETE /api/v1/billing/budgets/{id}."""
-        return cast("None", await self.request('DELETE', f'/api/v1/billing/budgets/{self.segment(id)}', binary_body=False, binary_response=False, options=options))
+        return cast("None", await self.request('DELETE', f'/api/v1/billing/budgets/{self.segment(id)}', query=query, binary_body=False, binary_response=False, options=options))
 
     async def billing_checkout(self, body: T.CheckoutRequest, *, options: RequestOptions | None = None) -> T.CheckoutResponse:
         """POST /api/v1/billing/checkout."""
@@ -1008,6 +1072,10 @@ class AsyncCloudApi(AsyncTransport):
         """DELETE /api/v1/devices/{id}."""
         return cast("None", await self.request('DELETE', f'/api/v1/devices/{self.segment(id)}', binary_body=False, binary_response=False, options=options))
 
+    async def install_link(self, body: T.InstallLinkRequest, *, options: RequestOptions | None = None) -> T.InstallLinkResponse:
+        """POST /api/v1/install-link."""
+        return cast("T.InstallLinkResponse", await self.request('POST', f'/api/v1/install-link', body=body, content_type='application/json', binary_body=False, binary_response=False, options=options))
+
     async def accept_invitation(self, body: T.AcceptInvitationRequest, *, options: RequestOptions | None = None) -> T.AccountDto:
         """POST /api/v1/invitations/accept."""
         return cast("T.AccountDto", await self.request('POST', f'/api/v1/invitations/accept', body=body, content_type='application/json', binary_body=False, binary_response=False, options=options))
@@ -1020,6 +1088,10 @@ class AsyncCloudApi(AsyncTransport):
         """POST /api/v1/marketplace/artifacts."""
         return cast("T.UploadArtifactResponse", await self.request('POST', f'/api/v1/marketplace/artifacts', body=body, query=query, content_type='application/zip', binary_body=True, binary_response=False, options=options))
 
+    async def browse_resources(self, query: T.BrowseResourcesQuery | None = None, *, options: RequestOptions | None = None) -> T.MarketplaceBrowseDto:
+        """GET /api/v1/marketplace/browse."""
+        return cast("T.MarketplaceBrowseDto", await self.request('GET', f'/api/v1/marketplace/browse', query=query, binary_body=False, binary_response=False, options=options))
+
     async def list_collections(self, query: T.ListCollectionsQuery | None = None, *, options: RequestOptions | None = None) -> T.Page_CollectionRefDto:
         """GET /api/v1/marketplace/collections."""
         return cast("T.Page_CollectionRefDto", await self.request('GET', f'/api/v1/marketplace/collections', query=query, binary_body=False, binary_response=False, options=options))
@@ -1028,9 +1100,17 @@ class AsyncCloudApi(AsyncTransport):
         """GET /api/v1/marketplace/collections/{slug}."""
         return cast("T.CollectionDto", await self.request('GET', f'/api/v1/marketplace/collections/{self.segment(slug)}', query=query, binary_body=False, binary_response=False, options=options))
 
+    async def create_deploy_key(self, body: T.CreateDeployKeyRequest, query: T.CreateDeployKeyQuery | None = None, *, options: RequestOptions | None = None) -> T.DeployKeyDto:
+        """POST /api/v1/marketplace/deploy-keys."""
+        return cast("T.DeployKeyDto", await self.request('POST', f'/api/v1/marketplace/deploy-keys', body=body, query=query, content_type='application/json', binary_body=False, binary_response=False, options=options))
+
     async def get_publisher(self, slug: str, query: T.GetPublisherQuery | None = None, *, options: RequestOptions | None = None) -> T.PublisherPageDto:
         """GET /api/v1/marketplace/publishers/{slug}."""
         return cast("T.PublisherPageDto", await self.request('GET', f'/api/v1/marketplace/publishers/{self.segment(slug)}', query=query, binary_body=False, binary_response=False, options=options))
+
+    async def get_publisher_resource(self, slug: str, kind: str, resource: str, *, options: RequestOptions | None = None) -> T.ResourceDetailDto:
+        """GET /api/v1/marketplace/publishers/{slug}/{kind}/{resource}."""
+        return cast("T.ResourceDetailDto", await self.request('GET', f'/api/v1/marketplace/publishers/{self.segment(slug)}/{self.segment(kind)}/{self.segment(resource)}', binary_body=False, binary_response=False, options=options))
 
     async def list_resources(self, query: T.ListResourcesQuery | None = None, *, options: RequestOptions | None = None) -> T.Page_ResourceSummaryDto:
         """GET /api/v1/marketplace/resources."""
@@ -1044,9 +1124,29 @@ class AsyncCloudApi(AsyncTransport):
         """GET /api/v1/marketplace/resources/{id}/artifact."""
         return cast("bytes", await self.request('GET', f'/api/v1/marketplace/resources/{self.segment(id)}/artifact', query=query, binary_body=False, binary_response=True, options=options))
 
+    async def set_resource_icon(self, id: str, body: T.SetResourceIconBody, query: T.SetResourceIconQuery | None = None, *, options: RequestOptions | None = None) -> T.ResourceIconDto:
+        """PUT /api/v1/marketplace/resources/{id}/icon."""
+        return cast("T.ResourceIconDto", await self.request('PUT', f'/api/v1/marketplace/resources/{self.segment(id)}/icon', body=body, query=query, content_type='image/jpeg', binary_body=False, binary_response=False, options=options))
+
+    async def remove_resource_icon(self, id: str, query: T.RemoveResourceIconQuery | None = None, *, options: RequestOptions | None = None) -> None:
+        """DELETE /api/v1/marketplace/resources/{id}/icon."""
+        return cast("None", await self.request('DELETE', f'/api/v1/marketplace/resources/{self.segment(id)}/icon', query=query, binary_body=False, binary_response=False, options=options))
+
+    async def get_resource_icon(self, id: str, sha256: str, *, options: RequestOptions | None = None) -> Union[list[int], T.HttpRedirect]:
+        """GET /api/v1/marketplace/resources/{id}/icon/{sha256}."""
+        return cast("Union[list[int], T.HttpRedirect]", await self.request('GET', f'/api/v1/marketplace/resources/{self.segment(id)}/icon/{self.segment(sha256)}', redirect_response=True, binary_body=False, binary_response=False, options=options))
+
     async def install_manifest(self, id: str, query: T.InstallManifestQuery | None = None, *, options: RequestOptions | None = None) -> T.InstallManifestDto:
         """GET /api/v1/marketplace/resources/{id}/install-manifest."""
         return cast("T.InstallManifestDto", await self.request('GET', f'/api/v1/marketplace/resources/{self.segment(id)}/install-manifest', query=query, binary_body=False, binary_response=False, options=options))
+
+    async def update_resource_source(self, id: str, body: T.UpdateSourceRequest, query: T.UpdateResourceSourceQuery | None = None, *, options: RequestOptions | None = None) -> T.ResourceSourceDto:
+        """PATCH /api/v1/marketplace/resources/{id}/source."""
+        return cast("T.ResourceSourceDto", await self.request('PATCH', f'/api/v1/marketplace/resources/{self.segment(id)}/source', body=body, query=query, content_type='application/json', binary_body=False, binary_response=False, options=options))
+
+    async def sync_resource_source(self, id: str, query: T.SyncResourceSourceQuery | None = None, *, options: RequestOptions | None = None) -> T.ResourceSourceDto:
+        """POST /api/v1/marketplace/resources/{id}/source/sync."""
+        return cast("T.ResourceSourceDto", await self.request('POST', f'/api/v1/marketplace/resources/{self.segment(id)}/source/sync', query=query, binary_body=False, binary_response=False, options=options))
 
     async def list_resource_versions(self, id: str, *, options: RequestOptions | None = None) -> T.Items_VersionSummaryDto:
         """GET /api/v1/marketplace/resources/{id}/versions."""
@@ -1204,6 +1304,10 @@ class AsyncCloudApi(AsyncTransport):
         """GET /api/v1/releases/artifacts/{id}."""
         return cast("bytes", await self.request('GET', f'/api/v1/releases/artifacts/{self.segment(id)}', binary_body=False, binary_response=True, options=options))
 
+    async def counted_release_download(self, id: str, query: T.CountedReleaseDownloadQuery | None = None, *, options: RequestOptions | None = None) -> T.HttpRedirect:
+        """GET /api/v1/releases/download/{id}."""
+        return cast("T.HttpRedirect", await self.request('GET', f'/api/v1/releases/download/{self.segment(id)}', query=query, redirect_response=True, binary_body=False, binary_response=False, options=options))
+
     async def release_history(self, query: T.ReleaseHistoryQuery | None = None, *, options: RequestOptions | None = None) -> list[T.ReleasePublication]:
         """GET /api/v1/releases/history."""
         return cast("list[T.ReleasePublication]", await self.request('GET', f'/api/v1/releases/history', query=query, binary_body=False, binary_response=False, options=options))
@@ -1347,6 +1451,10 @@ class AsyncCloudApi(AsyncTransport):
     async def report_usage(self, body: T.UsageReportRequest, *, options: RequestOptions | None = None) -> T.UsageReportResponse:
         """POST /api/v1/telemetry/usage."""
         return cast("T.UsageReportResponse", await self.request('POST', f'/api/v1/telemetry/usage', body=body, content_type='application/json', binary_body=False, binary_response=False, options=options))
+
+    async def visitor(self, *, options: RequestOptions | None = None) -> T.VisitorResponse:
+        """GET /api/v1/visitor."""
+        return cast("T.VisitorResponse", await self.request('GET', f'/api/v1/visitor', binary_body=False, binary_response=False, options=options))
 
     async def list_workspaces(self, query: T.ListWorkspacesQuery | None = None, *, options: RequestOptions | None = None) -> T.Page_WorkspaceDto:
         """GET /api/v1/workspaces."""
@@ -1512,6 +1620,14 @@ class AsyncCloudApi(AsyncTransport):
         """GET /healthz."""
         return cast("T.HealthResponse", await self.request('GET', f'/healthz', binary_body=False, binary_response=False, options=options))
 
+    async def release_install_router_ps1(self, *, options: RequestOptions | None = None) -> str:
+        """GET /install-router.ps1."""
+        return cast("str", await self.request('GET', f'/install-router.ps1', text_response=True, binary_body=False, binary_response=False, options=options))
+
+    async def release_install_router_sh(self, *, options: RequestOptions | None = None) -> str:
+        """GET /install-router.sh."""
+        return cast("str", await self.request('GET', f'/install-router.sh', text_response=True, binary_body=False, binary_response=False, options=options))
+
     async def release_install_ps1(self, *, options: RequestOptions | None = None) -> str:
         """GET /install.ps1."""
         return cast("str", await self.request('GET', f'/install.ps1', text_response=True, binary_body=False, binary_response=False, options=options))
@@ -1543,6 +1659,14 @@ class AsyncCloudApi(AsyncTransport):
     async def internal_resolve_ai_output_report(self, id: str, body: T.ResolveAiOutputReportRequest, *, options: RequestOptions | None = None) -> T.AiOutputReportOpsDto:
         """POST /internal/ops/reports/ai-output/{id}/resolve."""
         return cast("T.AiOutputReportOpsDto", await self.request('POST', f'/internal/ops/reports/ai-output/{self.segment(id)}/resolve', body=body, content_type='application/json', binary_body=False, binary_response=False, options=options))
+
+    async def internal_usage_failures(self, query: T.InternalUsageFailuresQuery | None = None, *, options: RequestOptions | None = None) -> T.UsageFailuresResponse:
+        """GET /internal/ops/telemetry/failures."""
+        return cast("T.UsageFailuresResponse", await self.request('GET', f'/internal/ops/telemetry/failures', query=query, binary_body=False, binary_response=False, options=options))
+
+    async def internal_usage_tool_errors(self, query: T.InternalUsageToolErrorsQuery | None = None, *, options: RequestOptions | None = None) -> T.UsageToolErrorsResponse:
+        """GET /internal/ops/telemetry/tool-errors."""
+        return cast("T.UsageToolErrorsResponse", await self.request('GET', f'/internal/ops/telemetry/tool-errors', query=query, binary_body=False, binary_response=False, options=options))
 
     async def internal_usage_summary(self, query: T.InternalUsageSummaryQuery | None = None, *, options: RequestOptions | None = None) -> T.UsageOpsResponse:
         """GET /internal/ops/telemetry/usage."""
@@ -1587,6 +1711,10 @@ class AsyncCloudApi(AsyncTransport):
     async def oauth_authorize_post(self, body: T.ConsentDecisionRequest, *, options: RequestOptions | None = None) -> Union[T.ConsentDecisionResponse, T.HttpRedirect]:
         """POST /oauth/authorize."""
         return cast("Union[T.ConsentDecisionResponse, T.HttpRedirect]", await self.request('POST', f'/oauth/authorize', body=body, content_type='application/json', redirect_response=True, binary_body=False, binary_response=False, options=options))
+
+    async def oauth_authorize_switch(self, body: T.ConsentSwitchRequest, *, options: RequestOptions | None = None) -> T.HttpRedirect:
+        """POST /oauth/authorize/switch."""
+        return cast("T.HttpRedirect", await self.request('POST', f'/oauth/authorize/switch', body=body, content_type='application/json', redirect_response=True, binary_body=False, binary_response=False, options=options))
 
     async def oauth_device_authorization(self, body: T.OauthDeviceAuthorizationBody, *, options: RequestOptions | None = None) -> T.DeviceAuthorizationResponse:
         """POST /oauth/device_authorization."""

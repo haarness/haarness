@@ -1267,9 +1267,19 @@
           "billing"
         ],
         "summary": "Create a budget over the account, a project or a router key.",
-        "description": "Auth: `cookie+csrf|bearer`, role ∈ {owner, billing}. Always the caller's default account: this route takes\nno `accountId`. The period defaults to the current UTC calendar month.",
+        "description": "Auth: `cookie+csrf|bearer`, role ∈ {owner, billing}. Accepts an optional `accountId`; defaults to the personal\naccount. The period defaults to the current UTC calendar month.",
         "operationId": "create_budget",
         "parameters": [
+          {
+            "name": "accountId",
+            "in": "query",
+            "description": "Defaults to the caller's personal account",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
           {
             "name": "X-CSRF-Token",
             "in": "header",
@@ -1333,6 +1343,16 @@
                 }
               }
             }
+          },
+          "404": {
+            "description": "`not_found`: unknown account, or the caller is not a member",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
           }
         }
       }
@@ -1343,7 +1363,7 @@
           "billing"
         ],
         "summary": "Delete a budget.",
-        "description": "Auth: `cookie+csrf|bearer`, role ∈ {owner, billing}. A budget of another billing account is indistinguishable\nfrom a missing one.",
+        "description": "Auth: `cookie+csrf|bearer`, role ∈ {owner, billing}. Accepts an optional `accountId`; defaults to the personal\naccount. A budget of another billing account is indistinguishable from a missing one.",
         "operationId": "delete_budget",
         "parameters": [
           {
@@ -1351,6 +1371,16 @@
             "in": "path",
             "description": "Budget id",
             "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "accountId",
+            "in": "query",
+            "description": "Defaults to the caller's personal account",
+            "required": false,
             "schema": {
               "type": "string",
               "format": "uuid"
@@ -1394,7 +1424,7 @@
             }
           },
           "404": {
-            "description": "`not_found`: unknown budget",
+            "description": "`not_found`: unknown budget, unknown account, or the caller is not a member",
             "content": {
               "application/json": {
                 "schema": {
@@ -1502,7 +1532,7 @@
             }
           },
           "409": {
-            "description": "`conflict`: a subscription is already active, or a request with this `Idempotency-Key` is still in flight; `idempotency_mismatch` when the key was used with a different body",
+            "description": "`conflict`: a subscription is already active; a plan checkout of the account is still open (`details.reason = checkout_pending`, `details.closesAt` when it closes: plan sessions close after about 30 minutes); or a request with this `Idempotency-Key` is still in flight. `idempotency_mismatch` when the key was used with a different body",
             "content": {
               "application/json": {
                 "schema": {
@@ -1894,7 +1924,7 @@
             }
           },
           "204": {
-            "description": "No subscription: no plan yet, the trial, or a granted plan"
+            "description": "No subscription: no plan yet, the trial, a granted plan, or one that ended (`canceled`, `incomplete_expired`)"
           },
           "401": {
             "description": "No session or token",
@@ -1983,7 +2013,7 @@
             }
           },
           "404": {
-            "description": "`not_found`: no subscription",
+            "description": "`not_found`: no subscription, or it has ended",
             "content": {
               "application/json": {
                 "schema": {
@@ -1993,7 +2023,7 @@
             }
           },
           "409": {
-            "description": "`invalid_state`: not bound to Stripe, or already canceled",
+            "description": "`invalid_state`: not bound to Stripe",
             "content": {
               "application/json": {
                 "schema": {
@@ -2079,7 +2109,7 @@
             }
           },
           "404": {
-            "description": "`not_found`: no subscription",
+            "description": "`not_found`: no subscription, or it has ended",
             "content": {
               "application/json": {
                 "schema": {
@@ -2089,7 +2119,7 @@
             }
           },
           "409": {
-            "description": "`invalid_state`: not bound to Stripe, or already canceled",
+            "description": "`invalid_state`: not bound to Stripe",
             "content": {
               "application/json": {
                 "schema": {
@@ -3068,6 +3098,50 @@
         }
       }
     },
+    "/api/v1/install-link": {
+      "post": {
+        "tags": [
+          "meta"
+        ],
+        "summary": "Emails the install link: the one-line installs, the download page, the Desktop downloads and the first three\nsteps, in the site's language, for a visitor on a phone to open on their computer.",
+        "description": "Auth: public; JSON from the website's exact `Origin` only. Nothing the caller sends reaches the message but the\nrecipient and the language. At most 2 per address in 10 minutes and 3 a day, 5 per network (an IPv4 address or\nan IPv6 /64) an hour, and a service-wide hourly budget; the answer is the same `202` whether the email went out\nor a budget held it back. The address is counted only as a hash that expires with its window.",
+        "operationId": "install_link",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/InstallLinkRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "Sent, or held back by a budget: the same answer either way",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InstallLinkResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Not a valid email address"
+          },
+          "403": {
+            "description": "Not from the website"
+          },
+          "409": {
+            "description": "Email delivery is not configured"
+          },
+          "503": {
+            "description": "The email could not be sent"
+          }
+        }
+      }
+    },
     "/api/v1/invitations/accept": {
       "post": {
         "tags": [
@@ -3236,6 +3310,68 @@
         }
       }
     },
+    "/api/v1/marketplace/browse": {
+      "get": {
+        "tags": [
+          "marketplace"
+        ],
+        "summary": "One numbered page of the listed catalogue, as the site shows it.",
+        "description": "Auth: public. Only public resources whose active version passed review; the same for every caller.",
+        "operationId": "browse_resources",
+        "parameters": [
+          {
+            "name": "kind",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/ResourceKind"
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "description": "Words to search the name, summary, slug and keywords for.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "page",
+            "in": "query",
+            "description": "1-based; the first page when absent.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "A page of resources",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MarketplaceBrowseDto"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "`validation_failed`: a page number below 1",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/marketplace/collections": {
       "get": {
         "tags": [
@@ -3347,6 +3483,80 @@
         }
       }
     },
+    "/api/v1/marketplace/deploy-keys": {
+      "post": {
+        "tags": [
+          "marketplace"
+        ],
+        "summary": "Create, or find, the read-only SSH deploy key for a private source repository.",
+        "description": "Auth: `cookie+csrf|bearer`, role ≥ builder. Add the returned public key to the repository, then submit an SSH\naddress with `source.deployKeyId`. The private key never leaves Cloud. Asking again for the same repository\nreturns the same key (`200`).",
+        "operationId": "create_deploy_key",
+        "parameters": [
+          {
+            "name": "accountId",
+            "in": "query",
+            "description": "Defaults to the personal account",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateDeployKeyRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The account's key for this repository",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeployKeyDto"
+                }
+              }
+            }
+          },
+          "201": {
+            "description": "A new key",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeployKeyDto"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "`validation_failed`: not an SSH repository address",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`provider_unavailable`: key storage is not configured",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/marketplace/publishers/{slug}": {
       "get": {
         "tags": [
@@ -3387,6 +3597,67 @@
           },
           "404": {
             "description": "Unknown publisher",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/marketplace/publishers/{slug}/{kind}/{resource}": {
+      "get": {
+        "tags": [
+          "marketplace"
+        ],
+        "summary": "One resource by its address on the site, `/marketplace/<kind>/<publisher>/<slug>`.",
+        "description": "Auth: public; private listings need `cookie|bearer`.",
+        "operationId": "get_publisher_resource",
+        "parameters": [
+          {
+            "name": "slug",
+            "in": "path",
+            "description": "Publisher slug",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "kind",
+            "in": "path",
+            "description": "`plugin`, `skill`, `agent`, `mcp` or `extension`",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "resource",
+            "in": "path",
+            "description": "Resource slug",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The resource",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResourceDetailDto"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown or not visible",
             "content": {
               "application/json": {
                 "schema": {
@@ -3611,6 +3882,272 @@
         }
       }
     },
+    "/api/v1/marketplace/resources/{id}/icon": {
+      "put": {
+        "tags": [
+          "marketplace"
+        ],
+        "summary": "Set or replace a resource's icon.",
+        "description": "Auth: `cookie+csrf|bearer` (`marketplace:write`), role ≥ builder in the owning account. The body is the image\nitself: PNG, JPEG, WebP or SVG, at most 512 KiB; what it is is read from the bytes, whatever `Content-Type` says\n(which has to name an image or be `application/octet-stream`). A raster image is 64–2048 pixels a side and square\nor close to it (at most 5:4); an SVG needs a `viewBox` (or `width` and `height`) of that shape and may not run\ncode or refer to anything outside itself (scripts, event handlers, `foreignObject`, external `href`s or `url()`s,\na DOCTYPE with entities). The icon belongs to the resource, so new versions and Git syncs keep it. Every resource\nresponse then carries its `iconUrl`.",
+        "operationId": "set_resource_icon",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Resource id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "accountId",
+            "in": "query",
+            "description": "Defaults to the personal account",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "description": "The image bytes (≤ 512 KiB)",
+          "content": {
+            "image/jpeg": {
+              "schema": {
+                "type": "array",
+                "items": {
+                  "type": "integer",
+                  "format": "int32",
+                  "minimum": 0
+                }
+              }
+            },
+            "image/png": {
+              "schema": {
+                "type": "array",
+                "items": {
+                  "type": "integer",
+                  "format": "int32",
+                  "minimum": 0
+                }
+              }
+            },
+            "image/svg+xml": {
+              "schema": {
+                "type": "array",
+                "items": {
+                  "type": "integer",
+                  "format": "int32",
+                  "minimum": 0
+                }
+              }
+            },
+            "image/webp": {
+              "schema": {
+                "type": "array",
+                "items": {
+                  "type": "integer",
+                  "format": "int32",
+                  "minimum": 0
+                }
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The icon the resource shows now",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResourceIconDto"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "`validation_failed`: too small, too large in pixels, not square enough, unreadable, or an SVG that could run code or load something; `details.code` says which",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown resource, or not the caller's",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "`payload_too_large`: over 512 KiB",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "`unsupported_media_type`: not a PNG, JPEG, WebP or SVG image",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "marketplace"
+        ],
+        "summary": "Remove a resource's icon.",
+        "description": "Auth: `cookie+csrf|bearer` (`marketplace:write`), role ≥ builder in the owning account. The resource shows its\nkind's glyph again. The image itself is deleted only once no other resource shows the same one. Removing an icon\nthat is already gone succeeds too.",
+        "operationId": "remove_resource_icon",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Resource id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "accountId",
+            "in": "query",
+            "description": "Defaults to the personal account",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "The resource has no icon"
+          },
+          "404": {
+            "description": "Unknown resource, or not the caller's",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/marketplace/resources/{id}/icon/{sha256}": {
+      "get": {
+        "tags": [
+          "marketplace"
+        ],
+        "summary": "A resource's icon image, at the `iconUrl` its responses carry.",
+        "description": "Auth: public; the icon of a resource only its account may see needs `cookie|bearer`, like the resource. The\naddress names the image's SHA-256, so the response may be cached for good (`immutable`; `public` for a public\nresource, `private` otherwise) and a new icon is a new address; an address the resource no longer shows answers\n`404`. It is served with `X-Content-Type-Options: nosniff` and a `Content-Security-Policy` that blocks scripts and\nevery load (`default-src 'none'; style-src 'unsafe-inline'; sandbox`), and answers `If-None-Match` with `304`.",
+        "operationId": "get_resource_icon",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Resource id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "sha256",
+            "in": "path",
+            "description": "The image's lowercase hex SHA-256, as in `iconUrl`",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The image",
+            "content": {
+              "image/png": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "integer",
+                    "format": "int32",
+                    "minimum": 0
+                  }
+                }
+              },
+              "image/jpeg": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "integer",
+                    "format": "int32",
+                    "minimum": 0
+                  }
+                }
+              },
+              "image/webp": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "integer",
+                    "format": "int32",
+                    "minimum": 0
+                  }
+                }
+              },
+              "image/svg+xml": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "integer",
+                    "format": "int32",
+                    "minimum": 0
+                  }
+                }
+              }
+            }
+          },
+          "304": {
+            "description": "Unchanged (`If-None-Match`)"
+          },
+          "404": {
+            "description": "Unknown or not visible resource, or not its icon",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/marketplace/resources/{id}/install-manifest": {
       "get": {
         "tags": [
@@ -3691,6 +4228,134 @@
           },
           "410": {
             "description": "`gone`: yanked without `allowYanked=1`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/marketplace/resources/{id}/source": {
+      "patch": {
+        "tags": [
+          "marketplace"
+        ],
+        "summary": "Start or stop keeping a resource in sync with its Git repository.",
+        "description": "Auth: `cookie+csrf|bearer`, role ≥ builder in the owning account. Starting works for a resource whose newest Git\nsubmission named a branch or tag; the branch is checked at once.",
+        "operationId": "update_resource_source",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Resource id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "accountId",
+            "in": "query",
+            "description": "Defaults to the personal account",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateSourceRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The source",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResourceSourceDto"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown resource, not the caller's, or no source to stop",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "`conflict`: not published from a Git branch or tag",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/marketplace/resources/{id}/source/sync": {
+      "post": {
+        "tags": [
+          "marketplace"
+        ],
+        "summary": "Check a resource's Git repository now.",
+        "description": "Auth: `cookie+csrf|bearer`, role ≥ builder in the owning account. The branch's commit is validated even if it\nwas seen before; the outcome arrives as a `marketplace_source` event.",
+        "operationId": "sync_resource_source",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Resource id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "accountId",
+            "in": "query",
+            "description": "Defaults to the personal account",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "The source, with the check queued",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResourceSourceDto"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown resource, not the caller's, or it follows no repository",
             "content": {
               "application/json": {
                 "schema": {
@@ -5805,6 +6470,50 @@
         }
       }
     },
+    "/api/v1/releases/download/{id}": {
+      "get": {
+        "tags": [
+          "releases"
+        ],
+        "summary": "Download a published file from the website, counted.",
+        "description": "Adds one to the day's count for the file's product, platform and channel and for `src` (the campaign source the\nvisit came from: lowercased, `other` unless it is 1–32 of `a-z0-9_-`, `direct` when absent), then redirects to\nthe address the release publishes for the file. Nothing about the person is kept. HEAD counts nothing.",
+        "operationId": "counted_release_download",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "src",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "302": {
+            "description": "Redirect to the file's published address"
+          },
+          "404": {
+            "description": "Not published",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/releases/history": {
       "get": {
         "tags": [
@@ -6404,7 +7113,7 @@
         "tags": [
           "remote"
         ],
-        "summary": "Proxies every native /v1 operation, including HTTP writes, SSE and terminal `WebSockets`.\nAppend /v1/host/projects to discover projects, then /v1/host/workspaces/{project}/v1/...\nUse HaarnessCloud.remoteHost(id).workspace(project) in SDKs; remote:control is required.",
+        "summary": "Proxies the computer's native /v1 operations, including HTTP writes, SSE and terminal `WebSockets`.\nAppend /v1/host/projects to discover projects, then /v1/host/workspaces/{project}/v1/...\nThe connector serves only v1/info, the v1/host routes it declares and each project's own /v1 API.\nUse HaarnessCloud.remoteHost(id).workspace(project) in SDKs; remote:control is required.",
         "operationId": "remote_host",
         "parameters": [
           {
@@ -6429,8 +7138,38 @@
           "200": {
             "description": "Native runtime response or event stream"
           },
+          "404": {
+            "description": "Not found, or a route no connector serves",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
           "409": {
             "description": "`conflict`: the computer is offline or its connection changed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "`payload_too_large`: a request body over 16 MiB, refused before it reaches the computer",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "`rate_limited`: earlier requests' bodies on their way take the computer's, its person's or the replica's budget; retry",
             "content": {
               "application/json": {
                 "schema": {
@@ -6529,7 +7268,7 @@
         "tags": [
           "remote"
         ],
-        "summary": "List remote sessions.",
+        "summary": "List remote sessions: the chats the caller shares. A chat shared on its own is its publisher's, never listed to\nthe account's other members.",
         "operationId": "list_remote_sessions",
         "parameters": [
           {
@@ -6610,7 +7349,7 @@
         "tags": [
           "remote"
         ],
-        "summary": "Get remote session.",
+        "summary": "Get remote session. Only its publisher finds it; to anyone else it is not found.",
         "operationId": "get_remote_session",
         "parameters": [
           {
@@ -6670,7 +7409,7 @@
         "tags": [
           "remote"
         ],
-        "summary": "Unpublish remote session.",
+        "summary": "Unpublish remote session: its publisher, or an owner or admin of the account; anyone else gets 404.",
         "operationId": "unpublish_remote_session",
         "parameters": [
           {
@@ -6725,7 +7464,7 @@
         "tags": [
           "remote"
         ],
-        "summary": "Proxies native /v1 operations within the published conversation tree and shared files.\nSupports HTTP writes and SSE. Host management, PTYs and unrelated chats are denied.\nUse HaarnessCloud.remoteSession(id) in SDKs; remote:control is required.",
+        "summary": "Proxies native /v1 operations within the published conversation tree and shared files, for its publisher only.\nSupports HTTP writes and SSE. Host management, PTYs and unrelated chats are denied.\nUse HaarnessCloud.remoteSession(id) in SDKs; remote:control is required.",
         "operationId": "remote_session",
         "parameters": [
           {
@@ -6760,8 +7499,38 @@
               }
             }
           },
+          "404": {
+            "description": "Not found, or a chat another person shared",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
           "409": {
             "description": "`conflict`: the computer is offline or its connection changed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "`payload_too_large`: a request body over 16 MiB, refused before it reaches the computer",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "`rate_limited`: earlier requests' bodies on their way take the computer's, its person's or the replica's budget; retry",
             "content": {
               "application/json": {
                 "schema": {
@@ -8217,6 +8986,28 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/visitor": {
+      "get": {
+        "tags": [
+          "meta"
+        ],
+        "summary": "Where the visitor is, for the website's cookie question: whether it has to ask before counting the visit.",
+        "description": "Auth: public. Never cached (`Cache-Control: private, no-store`): the answer is the caller's own.",
+        "operationId": "visitor",
+        "responses": {
+          "200": {
+            "description": "The visitor's country and whether consent is needed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VisitorResponse"
                 }
               }
             }
@@ -10516,6 +11307,48 @@
         }
       }
     },
+    "/install-router.ps1": {
+      "get": {
+        "tags": [
+          "releases"
+        ],
+        "summary": "Windows Haarness Router installer: `/install.ps1` with the router as its default product.",
+        "operationId": "release_install_router_ps1",
+        "responses": {
+          "200": {
+            "description": "Installer script",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/install-router.sh": {
+      "get": {
+        "tags": [
+          "releases"
+        ],
+        "summary": "POSIX Haarness Router installer: `/install.sh` with the router as its default product.",
+        "operationId": "release_install_router_sh",
+        "responses": {
+          "200": {
+            "description": "Installer script",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/install.ps1": {
       "get": {
         "tags": [
@@ -10930,12 +11763,282 @@
         }
       }
     },
+    "/internal/ops/telemetry/failures": {
+      "get": {
+        "tags": [
+          "internal"
+        ],
+        "summary": "Failed turns as installations reported them, the latest first: when, on which version, OS, provider and model,\nwhy (a kind and the error message the app scrubbed) and how far the turn got. Filters narrow it to one kind,\nprovider, model, version, OS, installation (by the start of its shortened id) or user.",
+        "description": "Auth: `internal` (an ops route, available in every environment; the metrics token does not open it).",
+        "operationId": "internal_usage_failures",
+        "parameters": [
+          {
+            "name": "days",
+            "in": "query",
+            "description": "1..=366, default 30.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "1..=500, default 100.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "kind",
+            "in": "query",
+            "description": "A failure kind, e.g. `quota`.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "provider",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "model",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "version",
+            "in": "query",
+            "description": "The version that ran the turn.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "os",
+            "in": "query",
+            "description": "`macos|linux|windows|other`",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "install",
+            "in": "query",
+            "description": "The start of a shortened install id (at least 4 hex digits).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "user",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/UserId"
+            }
+          },
+          {
+            "name": "tool",
+            "in": "query",
+            "description": "For `GET /internal/ops/telemetry/tool-errors`: one tool's messages.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Failed turns, the latest first",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UsageFailuresResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "`days` outside 1..=366, `limit` outside 1..=500, or an `install` shorter than 4 hex digits",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or wrong internal token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/internal/ops/telemetry/tool-errors": {
+      "get": {
+        "tags": [
+          "internal"
+        ],
+        "summary": "What failed tool calls answered (the app's own tools only, scrubbed by the app), grouped by tool and message,\nthe most errors first; `tool`, `provider`, `model`, `version` and `os` narrow it.",
+        "description": "Auth: `internal` (an ops route, available in every environment; the metrics token does not open it).",
+        "operationId": "internal_usage_tool_errors",
+        "parameters": [
+          {
+            "name": "days",
+            "in": "query",
+            "description": "1..=366, default 30.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "1..=500, default 100.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "kind",
+            "in": "query",
+            "description": "A failure kind, e.g. `quota`.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "provider",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "model",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "version",
+            "in": "query",
+            "description": "The version that ran the turn.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "os",
+            "in": "query",
+            "description": "`macos|linux|windows|other`",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "install",
+            "in": "query",
+            "description": "The start of a shortened install id (at least 4 hex digits).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "user",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/UserId"
+            }
+          },
+          {
+            "name": "tool",
+            "in": "query",
+            "description": "For `GET /internal/ops/telemetry/tool-errors`: one tool's messages.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Tool error messages, the most common first",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UsageToolErrorsResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "`days` outside 1..=366 or `limit` outside 1..=500",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or wrong internal token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/internal/ops/telemetry/usage": {
       "get": {
         "tags": [
           "internal"
         ],
-        "summary": "Usage statistics across every installation: per-day totals, top models and tools, client versions, operating\nsystems and the 50 users with the most tokens (user ids, never emails).",
+        "summary": "Usage statistics across every installation: per-day totals, top models and tools, why turns failed, turns and\nfailures by the version that ran them, client versions, operating systems and the 50 users with the most tokens\n(user ids, never emails).",
         "description": "Auth: `internal` (an ops route, available in every environment; the metrics token does not open it).",
         "operationId": "internal_usage_summary",
         "parameters": [
@@ -11625,6 +12728,52 @@
           },
           "302": {
             "description": "Redirect to `redirect_uri` with `code` or `error`"
+          },
+          "400": {
+            "description": "Unknown or expired request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No session",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/oauth/authorize/switch": {
+      "post": {
+        "tags": [
+          "identity"
+        ],
+        "summary": "\"Use another account\" on the consent page: signs this browser out and sends it to the sign-in page, which returns\nto the same request's consent for whoever signs in.",
+        "description": "Auth: `cookie+csrf` (the form the consent page posts).",
+        "operationId": "oauth_authorize_switch",
+        "requestBody": {
+          "description": "The request to come back to",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConsentSwitchRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "302": {
+            "description": "Redirect to the sign-in page, which returns to the consent page"
           },
           "400": {
             "description": "Unknown or expired request",
@@ -13296,6 +14445,15 @@
                 "enum": [
                   "trial"
                 ]
+              },
+              "returnTo": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "The page of the app Stripe sends the person back to (a path under `/app`), so a trial started from where\nthey were working ends there instead of on Billing. Default: Billing.",
+                "maxLength": 200,
+                "pattern": "^(?!.*\\.\\.)/app(?:(?:/[A-Za-z0-9_.-]+)+/?)?$"
               }
             }
           },
@@ -13324,7 +14482,7 @@
             }
           }
         ],
-        "description": "`{\"kind\":\"subscription\",\"planCode\":\"pro\",\"interval\":\"year\"}` | `{\"kind\":\"subscription\",\"planCode\":\"team\",\"seats\":5}` |\n`{\"kind\":\"topup\",\"topupCode\":\"topup_20\"}` | `{\"kind\":\"trial\"}` (save a card, claim the trial) |\n`{\"kind\":\"payment_method\"}` (save a card for automatic top-ups)."
+        "description": "`{\"kind\":\"subscription\",\"planCode\":\"pro\",\"interval\":\"year\"}` | `{\"kind\":\"subscription\",\"planCode\":\"team\",\"seats\":5}` |\n`{\"kind\":\"topup\",\"topupCode\":\"topup_20\"}` | `{\"kind\":\"trial\",\"returnTo\":\"/app\"}` (save a card, claim the trial) |\n`{\"kind\":\"payment_method\"}` (save a card for automatic top-ups)."
       },
       "CheckoutResponse": {
         "type": "object",
@@ -13914,6 +15072,25 @@
           }
         }
       },
+      "ConsentSwitchRequest": {
+        "type": "object",
+        "description": "The consent page's \"Use another account\": the browser signs out and signs in again for the same request.",
+        "required": [
+          "requestId"
+        ],
+        "properties": {
+          "csrfToken": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "form posts carry the CSRF token here (§5.1); JSON clients use the header and leave it None"
+          },
+          "requestId": {
+            "$ref": "#/components/schemas/OauthRequestId"
+          }
+        }
+      },
       "CreateAccountApiKeyRequest": {
         "type": "object",
         "required": [
@@ -14109,6 +15286,19 @@
           }
         },
         "additionalProperties": false
+      },
+      "CreateDeployKeyRequest": {
+        "type": "object",
+        "description": "`POST /api/v1/marketplace/deploy-keys`: the repository the key is for. An account has one key per repository\n(GitHub accepts a deploy key on one repository only), so asking again returns the same key.",
+        "properties": {
+          "repository": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The SSH address the key will read, such as `git@github.com:acme/skills.git`."
+          }
+        }
       },
       "CreateInvitationRequest": {
         "type": "object",
@@ -14549,6 +15739,31 @@
             "format": "date-time"
           }
         }
+      },
+      "DeployKeyDto": {
+        "type": "object",
+        "description": "A read-only SSH key for a private source repository. Only the public half is ever shown.",
+        "required": [
+          "id",
+          "publicKey",
+          "createdAt"
+        ],
+        "properties": {
+          "createdAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "id": {
+            "$ref": "#/components/schemas/DeployKeyId"
+          },
+          "publicKey": {
+            "type": "string",
+            "description": "`ssh-ed25519 …`, to add to the repository as a read-only deploy key."
+          }
+        }
+      },
+      "DeployKeyId": {
+        "type": "string"
       },
       "DesiredState": {
         "type": "string",
@@ -15435,6 +16650,40 @@
         },
         "additionalProperties": false
       },
+      "InstallLinkRequest": {
+        "type": "object",
+        "description": "`POST /api/v1/install-link`: an address to send the install link to, from a phone on haarness.ai.",
+        "required": [
+          "email"
+        ],
+        "properties": {
+          "email": {
+            "type": "string",
+            "example": "ada@example.com"
+          },
+          "locale": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The site's language for the email (`fr`, `pt-BR`…); English when absent or not one of the site's 17.",
+            "example": "fr"
+          }
+        }
+      },
+      "InstallLinkResponse": {
+        "type": "object",
+        "description": "`POST /api/v1/install-link` → `{\"status\":\"accepted\"}`, whether the email went out or a budget held it back.",
+        "required": [
+          "status"
+        ],
+        "properties": {
+          "status": {
+            "type": "string",
+            "description": "Always `\"accepted\"`."
+          }
+        }
+      },
       "InstallLockDto": {
         "type": "object",
         "required": [
@@ -15514,6 +16763,13 @@
           "name"
         ],
         "properties": {
+          "iconUrl": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The resource's icon, as in `ResourceSummaryDto::icon_url`."
+          },
           "id": {
             "$ref": "#/components/schemas/ResourceId"
           },
@@ -16886,6 +18142,46 @@
           },
           {
             "type": "object",
+            "description": "Queues the one welcome email of each new account (`users.welcome_email_due`), clearing the flag in the same\ntransaction so no account is welcomed twice.",
+            "required": [
+              "payload",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "welcome_email_sweep"
+                ]
+              },
+              "payload": {
+                "type": "object",
+                "description": "Queues the one welcome email of each new account (`users.welcome_email_due`), clearing the flag in the same\ntransaction so no account is welcomed twice."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Gives the free starter credits to each person's own account still owed them (accounts made before they\nexisted, a sign-up that did not grant them); the grant is idempotent per billing account.",
+            "required": [
+              "payload",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "starter_credit_sweep"
+                ]
+              },
+              "payload": {
+                "type": "object",
+                "description": "Gives the free starter credits to each person's own account still owed them (accounts made before they\nexisted, a sign-up that did not grant them); the grant is idempotent per billing account."
+              }
+            }
+          },
+          {
+            "type": "object",
             "required": [
               "payload",
               "kind"
@@ -16931,6 +18227,57 @@
                 "properties": {
                   "submission_id": {
                     "$ref": "#/components/schemas/SubmissionId"
+                  }
+                }
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Claims the Git-synced marketplace sources whose next check is due and queues one\n[`JobKind::MarketplaceSourceSync`] for each.",
+            "required": [
+              "payload",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "marketplace_source_sweep"
+                ]
+              },
+              "payload": {
+                "type": "object",
+                "description": "Claims the Git-synced marketplace sources whose next check is due and queues one\n[`JobKind::MarketplaceSourceSync`] for each."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Checks one resource's Git source: when its branch points at a commit the worker has not acted on yet (or\n`force`, the publisher's \"Sync now\"), submits that commit through `ValidateSubmission`.",
+            "required": [
+              "payload",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "marketplace_source_sync"
+                ]
+              },
+              "payload": {
+                "type": "object",
+                "description": "Checks one resource's Git source: when its branch points at a commit the worker has not acted on yet (or\n`force`, the publisher's \"Sync now\"), submits that commit through `ValidateSubmission`.",
+                "required": [
+                  "resource_id"
+                ],
+                "properties": {
+                  "force": {
+                    "type": "boolean"
+                  },
+                  "resource_id": {
+                    "$ref": "#/components/schemas/ResourceId"
                   }
                 }
               }
@@ -17232,6 +18579,47 @@
               "null"
             ],
             "format": "uuid"
+          }
+        }
+      },
+      "MarketplaceBrowseDto": {
+        "type": "object",
+        "description": "One page of the listed catalogue: public resources whose active version passed review, the latest change first,\n[`MarketplaceBrowseDto::page_size`] to a page. Numbered pages, unlike the cursors of\n`GET /api/v1/marketplace/resources`, give each page an address of its own on the site.",
+        "required": [
+          "items",
+          "page",
+          "pageCount",
+          "pageSize",
+          "total"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ResourceSummaryDto"
+            }
+          },
+          "page": {
+            "type": "integer",
+            "format": "int32",
+            "description": "1-based.",
+            "minimum": 0
+          },
+          "pageCount": {
+            "type": "integer",
+            "format": "int32",
+            "description": "At least 1, also when nothing matches.",
+            "minimum": 0
+          },
+          "pageSize": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "total": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
           }
         }
       },
@@ -17638,8 +19026,25 @@
           "provider": {
             "type": "string"
           },
+          "reasoningEfforts": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "The reasoning levels the provider lists for this model, as it spells them (an open set: a level may be new,\nsuch as `ultra`). Absent when the provider names none or could not be read; clients then offer every level."
+          },
           "status": {
             "$ref": "#/components/schemas/TariffStatus"
+          },
+          "supportsVision": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Whether the model reads images, when the provider says."
           }
         }
       },
@@ -17656,7 +19061,7 @@
               "string",
               "null"
             ],
-            "description": "The model Cloud workspaces start on, when it is configured and active in this pricebook (`provider/model`)."
+            "description": "The model Cloud workspaces and new chats start on (`provider/model`): the configured one while this pricebook\noffers it, otherwise the one Cloud recommends in its place. Absent only when nothing is active."
           },
           "models": {
             "type": "array",
@@ -18731,7 +20136,8 @@
                 "summary",
                 "keywords",
                 "visibility",
-                "updatedAt"
+                "updatedAt",
+                "pageUrl"
               ],
               "properties": {
                 "category": {
@@ -18739,6 +20145,13 @@
                     "string",
                     "null"
                   ]
+                },
+                "iconUrl": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "description": "The resource's icon: an absolute URL on this Cloud, `null` when it has none. The URL names the image's\ndigest, so it changes whenever the icon does and may be cached for good."
                 },
                 "id": {
                   "$ref": "#/components/schemas/ResourceId"
@@ -18764,6 +20177,10 @@
                 },
                 "name": {
                   "type": "string"
+                },
+                "pageUrl": {
+                  "type": "string",
+                  "description": "The resource's one page on the site, `<web origin>/marketplace/<kind>/<publisher>/<slug>`: the address to\nlink to and share."
                 },
                 "publisher": {
                   "$ref": "#/components/schemas/PublisherRefDto"
@@ -19602,6 +21019,11 @@
             "type": "string",
             "description": "The service fee added to every top-up, in percent of its face value."
           },
+          "starterCredits": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The free AI credits a person's own new account starts with, no card needed; 0 when none are given."
+          },
           "topups": {
             "type": "array",
             "items": {
@@ -20385,6 +21807,17 @@
               "collections"
             ],
             "properties": {
+              "accountId": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/AccountId",
+                    "description": "Owner only: the account that owns the resource, to pass as `accountId` when changing it."
+                  }
+                ]
+              },
               "activeVersion": {
                 "oneOf": [
                   {
@@ -20410,10 +21843,25 @@
               "notes": {
                 "type": "string"
               },
+              "owner": {
+                "type": "boolean",
+                "description": "The caller may change the resource (its icon, its source): a member of the owning account who can publish\nthere."
+              },
               "repositoryUrl": {
                 "type": [
                   "string",
                   "null"
+                ]
+              },
+              "source": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/ResourceSourceDto",
+                    "description": "The Git repository the resource follows, when it was published from one with tracking."
+                  }
                 ]
               },
               "versions": {
@@ -20425,6 +21873,51 @@
             }
           }
         ]
+      },
+      "ResourceIconDto": {
+        "type": "object",
+        "description": "`PUT /api/v1/marketplace/resources/{id}/icon`: the icon the resource shows now.",
+        "required": [
+          "iconUrl",
+          "sha256",
+          "contentType",
+          "sizeBytes"
+        ],
+        "properties": {
+          "contentType": {
+            "type": "string",
+            "description": "`image/png`, `image/jpeg`, `image/webp` or `image/svg+xml`, read from the bytes."
+          },
+          "height": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "iconUrl": {
+            "type": "string",
+            "description": "The same absolute URL as the resource's `iconUrl`."
+          },
+          "sha256": {
+            "type": "string",
+            "description": "Lowercase hex SHA-256 of the image."
+          },
+          "sizeBytes": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "width": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Pixels of a raster image; absent for an SVG.",
+            "minimum": 0
+          }
+        }
       },
       "ResourceId": {
         "type": "string"
@@ -20439,6 +21932,121 @@
           "extension"
         ]
       },
+      "ResourceSourceDto": {
+        "type": "object",
+        "description": "Where a resource's versions come from. Everyone sees the repository (unless it is private), the branch and the\nlast synced commit; the owning account also sees the state of the checks.",
+        "required": [
+          "kind",
+          "tracking",
+          "private"
+        ],
+        "properties": {
+          "accountId": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AccountId",
+                "description": "Owner only: the account that owns the resource, to pass as `accountId` when changing the source."
+              }
+            ]
+          },
+          "checkedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When the repository was last checked."
+          },
+          "deployKey": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/DeployKeyDto",
+                "description": "Owner only: the deploy key to add to the repository."
+              }
+            ]
+          },
+          "failure": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SourceFailureDto",
+                "description": "Owner only: why the last check or version failed, until one succeeds."
+              }
+            ]
+          },
+          "kind": {
+            "type": "string",
+            "description": "`git`."
+          },
+          "nextCheckAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Owner only: when the next check is due (tracking sources)."
+          },
+          "owner": {
+            "type": "boolean",
+            "description": "The caller may change the source: a member of the owning account who can publish there."
+          },
+          "path": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "private": {
+            "type": "boolean",
+            "description": "Read over SSH with a deploy key."
+          },
+          "ref": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The branch or tag followed; absent for the repository's default branch."
+          },
+          "syncedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When the newest version was made from the repository."
+          },
+          "syncedCommit": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The commit whose files the newest version holds."
+          },
+          "syncing": {
+            "type": "boolean",
+            "description": "Owner only: a commit is being validated right now."
+          },
+          "tracking": {
+            "type": "boolean",
+            "description": "Whether Cloud keeps checking the repository."
+          },
+          "url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The repository address; absent for a private repository read with a deploy key, except for its owner."
+          }
+        }
+      },
       "ResourceSummaryDto": {
         "type": "object",
         "required": [
@@ -20450,7 +22058,8 @@
           "summary",
           "keywords",
           "visibility",
-          "updatedAt"
+          "updatedAt",
+          "pageUrl"
         ],
         "properties": {
           "category": {
@@ -20458,6 +22067,13 @@
               "string",
               "null"
             ]
+          },
+          "iconUrl": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The resource's icon: an absolute URL on this Cloud, `null` when it has none. The URL names the image's\ndigest, so it changes whenever the icon does and may be cached for good."
           },
           "id": {
             "$ref": "#/components/schemas/ResourceId"
@@ -20483,6 +22099,10 @@
           },
           "name": {
             "type": "string"
+          },
+          "pageUrl": {
+            "type": "string",
+            "description": "The resource's one page on the site, `<web origin>/marketplace/<kind>/<publisher>/<slug>`: the address to\nlink to and share."
           },
           "publisher": {
             "$ref": "#/components/schemas/PublisherRefDto"
@@ -20756,19 +22376,22 @@
             "type": [
               "string",
               "null"
-            ]
+            ],
+            "description": "Google Cloud project for Vertex AI. Required with an OAuth access token; optional with a Vertex AI API key\n(`AIza…` or `AQ.…`), which already belongs to a project and uses Vertex's global endpoint when none is set."
           },
           "region": {
             "type": [
               "string",
               "null"
-            ]
+            ],
+            "description": "AWS region for Amazon Bedrock; location for Google Vertex AI (default `global`)."
           },
           "resource": {
             "type": [
               "string",
               "null"
-            ]
+            ],
+            "description": "The Azure resource name."
           }
         },
         "additionalProperties": false
@@ -21144,6 +22767,27 @@
       "SnapshotId": {
         "type": "string"
       },
+      "SourceFailureDto": {
+        "type": "object",
+        "required": [
+          "code",
+          "message",
+          "since"
+        ],
+        "properties": {
+          "code": {
+            "type": "string",
+            "description": "`unreachable` (the repository or branch could not be read), `rejected` (the commit's files failed\nvalidation) or `stalled` (validation never finished)."
+          },
+          "message": {
+            "type": "string"
+          },
+          "since": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
       "StopReason": {
         "type": "string",
         "enum": [
@@ -21240,6 +22884,17 @@
               "kind"
             ],
             "properties": {
+              "deployKeyId": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/DeployKeyId",
+                    "description": "The read-only key (`POST /api/v1/marketplace/deploy-keys`) that reads a private repository over SSH."
+                  }
+                ]
+              },
               "kind": {
                 "type": "string",
                 "enum": [
@@ -21256,10 +22911,16 @@
                 "type": [
                   "string",
                   "null"
-                ]
+                ],
+                "description": "A branch, tag or full commit id; the default branch when absent."
+              },
+              "track": {
+                "type": "boolean",
+                "description": "Keep the resource in sync: Cloud checks the branch or tag on a schedule and publishes each change to the\nresource's files as a new version. Needs a branch or tag, not a commit id."
               },
               "url": {
-                "type": "string"
+                "type": "string",
+                "description": "`https://host/owner/repository`, or an SSH address (`git@host:owner/repository.git`) read with\n`deployKeyId`."
               }
             }
           },
@@ -21711,6 +23372,18 @@
         },
         "additionalProperties": false
       },
+      "UpdateSourceRequest": {
+        "type": "object",
+        "description": "`PATCH /api/v1/marketplace/resources/{id}/source`: start or stop following the repository. Starting works for\nany resource whose newest version came from a Git repository.",
+        "required": [
+          "tracking"
+        ],
+        "properties": {
+          "tracking": {
+            "type": "boolean"
+          }
+        }
+      },
       "UpdateWalletRequest": {
         "type": "object",
         "properties": {
@@ -21913,6 +23586,13 @@
             "format": "int64",
             "minimum": 0
           },
+          "failures": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/UsageFailureReport"
+            },
+            "description": "The day's failed turns, at most 100 (apps send their latest 50). Omitted when no turn failed, and by apps\nolder than this field."
+          },
           "fileChanges": {
             "type": "integer",
             "format": "int64",
@@ -21965,6 +23645,13 @@
             "format": "int64",
             "minimum": 0
           },
+          "toolErrorMessages": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/UsageToolErrorReport"
+            },
+            "description": "What failed tool calls answered, for the app's own tools: at most 64 rows. Omitted when none failed, and by\napps older than this field."
+          },
           "toolErrors": {
             "type": "integer",
             "format": "int64",
@@ -21981,6 +23668,13 @@
             "type": "integer",
             "format": "int64",
             "minimum": 0
+          },
+          "versions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/UsageVersionReport"
+            },
+            "description": "The day's turns by the app version that ran them: at most 16 rows, unique by `version`. Omitted by apps older\nthan this field."
           }
         },
         "additionalProperties": false
@@ -22098,6 +23792,271 @@
             "type": "integer",
             "format": "int64",
             "minimum": 0
+          }
+        }
+      },
+      "UsageFailureDto": {
+        "type": "object",
+        "description": "One failed turn as an installation reported it.",
+        "required": [
+          "at",
+          "turnId",
+          "installId",
+          "os",
+          "arch",
+          "version",
+          "kind",
+          "provider",
+          "model",
+          "durationMs",
+          "toolCalls",
+          "toolErrors",
+          "inputTokens",
+          "outputTokens"
+        ],
+        "properties": {
+          "arch": {
+            "type": "string"
+          },
+          "at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "durationMs": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "inputTokens": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "installId": {
+            "type": "string",
+            "description": "The first 8 hex digits of the install id."
+          },
+          "kind": {
+            "type": "string"
+          },
+          "lastTool": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "message": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "model": {
+            "type": "string"
+          },
+          "os": {
+            "type": "string",
+            "description": "The installation's operating system and CPU."
+          },
+          "outputTokens": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "provider": {
+            "type": "string"
+          },
+          "toolCalls": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "toolErrors": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "turnId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "userId": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/UserId"
+              }
+            ]
+          },
+          "version": {
+            "type": "string",
+            "description": "The version that ran the turn."
+          }
+        }
+      },
+      "UsageFailureKind": {
+        "type": "string",
+        "description": "Why a turn failed, from a closed list the app chooses from. A kind this server does not know yet, from a newer\napp, counts as `other`.",
+        "enum": [
+          "rate_limited",
+          "quota",
+          "auth",
+          "model_unavailable",
+          "unsupported_input",
+          "context_overflow",
+          "overloaded",
+          "provider_error",
+          "invalid_request",
+          "endpoint",
+          "network",
+          "timeout",
+          "incomplete",
+          "empty_reply",
+          "blocked",
+          "tool_call_unreadable",
+          "compaction",
+          "hook",
+          "internal",
+          "other"
+        ]
+      },
+      "UsageFailureReport": {
+        "type": "object",
+        "description": "One failed turn. Fields this server doesn't know yet, from a newer app, are ignored rather than refused.",
+        "required": [
+          "turnId",
+          "at",
+          "kind",
+          "provider",
+          "model",
+          "version"
+        ],
+        "properties": {
+          "at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the turn started."
+          },
+          "durationMs": {
+            "type": "integer",
+            "format": "int64",
+            "description": "From the turn's start to its failure.",
+            "minimum": 0
+          },
+          "inputTokens": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "kind": {
+            "$ref": "#/components/schemas/UsageFailureKind"
+          },
+          "lastTool": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The last tool the turn called, named as in `tools`."
+          },
+          "message": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The error the turn's transcript showed, scrubbed by the app: at most 1,000 characters on one line. Omitted\nwhen nothing was left, and for a hook's refusal."
+          },
+          "model": {
+            "type": "string",
+            "description": "1–100 characters of `[A-Za-z0-9._:/@+-]`, named as in `models`."
+          },
+          "outputTokens": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "provider": {
+            "type": "string",
+            "description": "1–100 characters of `[A-Za-z0-9._:/@+-]`, named as in `models`."
+          },
+          "toolCalls": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "toolErrors": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "turnId": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The turn's id in the app's history, unique within the installation."
+          },
+          "version": {
+            "type": "string",
+            "description": "The app version that ran the turn, 1–64 characters of `[A-Za-z0-9._+-]`; `unknown` for turns the app\nrecorded before it kept versions."
+          }
+        }
+      },
+      "UsageFailureTotalsDto": {
+        "type": "object",
+        "description": "Failed turns of one kind on one model over a window.",
+        "required": [
+          "kind",
+          "provider",
+          "model",
+          "turns",
+          "installs"
+        ],
+        "properties": {
+          "installs": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Installations that reported such a failure in the window.",
+            "minimum": 0
+          },
+          "kind": {
+            "type": "string",
+            "description": "A [`UsageFailureKind`] in its wire spelling."
+          },
+          "model": {
+            "type": "string"
+          },
+          "provider": {
+            "type": "string"
+          },
+          "turns": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "UsageFailuresResponse": {
+        "type": "object",
+        "description": "`GET /internal/ops/telemetry/failures`: failed turns, the latest first.",
+        "required": [
+          "from",
+          "to",
+          "failures"
+        ],
+        "properties": {
+          "failures": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/UsageFailureDto"
+            }
+          },
+          "from": {
+            "type": "string",
+            "format": "date"
+          },
+          "to": {
+            "type": "string",
+            "format": "date"
           }
         }
       },
@@ -22319,6 +24278,7 @@
           "anonymousInstalls",
           "chats",
           "turns",
+          "failedTurns",
           "inputTokens",
           "outputTokens",
           "cacheReadTokens",
@@ -22363,6 +24323,11 @@
             "type": "string",
             "format": "date"
           },
+          "failedTurns": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
           "inputTokens": {
             "type": "integer",
             "format": "int64",
@@ -22395,6 +24360,8 @@
           "days",
           "models",
           "tools",
+          "failures",
+          "versionTurns",
           "versions",
           "os",
           "users"
@@ -22406,6 +24373,13 @@
               "$ref": "#/components/schemas/UsageOpsDayDto"
             },
             "description": "The days of the window with at least one report, oldest first."
+          },
+          "failures": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/UsageFailureTotalsDto"
+            },
+            "description": "Why turns failed in the window, the most common first."
           },
           "from": {
             "type": "string",
@@ -22440,6 +24414,13 @@
               "$ref": "#/components/schemas/UsageUserTotalsDto"
             },
             "description": "The 50 linked users with the most tokens (input + output + cache read + cache write) in the window."
+          },
+          "versionTurns": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/UsageVersionTotalsDto"
+            },
+            "description": "Turns and failed turns in the window by the app version that ran them, the most turns first. Counts only\nreports from apps that send them (0.1.22 and later); `unknown` holds turns those apps recorded before."
           },
           "versions": {
             "type": "array",
@@ -22526,6 +24507,7 @@
           "days",
           "models",
           "tools",
+          "failures",
           "installs"
         ],
         "properties": {
@@ -22535,6 +24517,13 @@
               "$ref": "#/components/schemas/UsageDayTotalsDto"
             },
             "description": "The days of the window with at least one report, oldest first."
+          },
+          "failures": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/UsageFailureTotalsDto"
+            },
+            "description": "Why turns failed in the window, the most common first."
           },
           "from": {
             "type": "string",
@@ -22564,6 +24553,123 @@
               "$ref": "#/components/schemas/UsageToolTotalsDto"
             },
             "description": "The most-called tools in the window."
+          }
+        }
+      },
+      "UsageToolErrorReport": {
+        "type": "object",
+        "description": "What failed calls of one tool answered on one model and version, and how many did. Fields this server doesn't\nknow yet are ignored.",
+        "required": [
+          "tool",
+          "provider",
+          "model",
+          "version",
+          "message",
+          "errors"
+        ],
+        "properties": {
+          "errors": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "message": {
+            "type": "string",
+            "description": "Scrubbed by the app: 1–1,000 characters on one line."
+          },
+          "model": {
+            "type": "string"
+          },
+          "provider": {
+            "type": "string"
+          },
+          "tool": {
+            "type": "string",
+            "description": "Named as in `tools`."
+          },
+          "version": {
+            "type": "string"
+          }
+        }
+      },
+      "UsageToolErrorTotalsDto": {
+        "type": "object",
+        "required": [
+          "tool",
+          "message",
+          "errors",
+          "installs",
+          "providers",
+          "models",
+          "versions",
+          "lastDay"
+        ],
+        "properties": {
+          "errors": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "installs": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Installations that reported this message in the window.",
+            "minimum": 0
+          },
+          "lastDay": {
+            "type": "string",
+            "format": "date",
+            "description": "The latest day it was reported."
+          },
+          "message": {
+            "type": "string"
+          },
+          "models": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "providers": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The providers, models and versions it came from, the most errors first (at most 5 each)."
+          },
+          "tool": {
+            "type": "string"
+          },
+          "versions": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "UsageToolErrorsResponse": {
+        "type": "object",
+        "description": "`GET /internal/ops/telemetry/tool-errors`: what failed tool calls answered, the most common first.",
+        "required": [
+          "from",
+          "to",
+          "toolErrors"
+        ],
+        "properties": {
+          "from": {
+            "type": "string",
+            "format": "date"
+          },
+          "to": {
+            "type": "string",
+            "format": "date"
+          },
+          "toolErrors": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/UsageToolErrorTotalsDto"
+            }
           }
         }
       },
@@ -22683,6 +24789,90 @@
             "minimum": 0
           },
           "value": {
+            "type": "string"
+          }
+        }
+      },
+      "UsageVersionReport": {
+        "type": "object",
+        "description": "The turns one app version ran on the day, counted as the day's totals are. Fields this server doesn't know yet\nare ignored.",
+        "required": [
+          "version",
+          "turns"
+        ],
+        "properties": {
+          "completedTurns": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "failedTurns": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "interruptedTurns": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "turns": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "version": {
+            "type": "string",
+            "description": "As in [`UsageFailureReport::version`]."
+          }
+        }
+      },
+      "UsageVersionTotalsDto": {
+        "type": "object",
+        "description": "One app version's turns over a window.",
+        "required": [
+          "version",
+          "turns",
+          "completedTurns",
+          "failedTurns",
+          "interruptedTurns",
+          "installs",
+          "failingInstalls"
+        ],
+        "properties": {
+          "completedTurns": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "failedTurns": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "failingInstalls": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Of those, the installations with at least one failed turn on it.",
+            "minimum": 0
+          },
+          "installs": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Installations that ran this version in the window.",
+            "minimum": 0
+          },
+          "interruptedTurns": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "turns": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "version": {
             "type": "string"
           }
         }
@@ -22819,6 +25009,27 @@
           "private"
         ]
       },
+      "VisitorResponse": {
+        "type": "object",
+        "description": "`GET /api/v1/visitor`: where the website's visitor is, as far as the edge can tell.",
+        "required": [
+          "consentRequired"
+        ],
+        "properties": {
+          "consentRequired": {
+            "type": "boolean",
+            "description": "Whether the law there asks for consent before an analytics cookie is set (the EEA, the United Kingdom,\nSwitzerland and the territories that follow their rules). `true` whenever the country is unknown."
+          },
+          "country": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The ISO 3166-1 country of the visitor's address, from the edge proxy; `null` when it is unknown.",
+            "example": "FR"
+          }
+        }
+      },
       "WalletDto": {
         "type": "object",
         "description": "`GET /api/v1/billing/wallet`; the §3.2.4 example shows a running workspace with the 10 unit-second\n`ComputeLead` hold of §7 step 3.",
@@ -22891,6 +25102,14 @@
           },
           "purchased": {
             "$ref": "#/components/schemas/Amount"
+          },
+          "purchasedIsStarter": {
+            "type": "boolean",
+            "description": "The purchased balance holds the free starter credits only: the account was given them and has bought\nnothing yet, so it is named for what it is."
+          },
+          "purchasedPays": {
+            "type": "boolean",
+            "description": "Purchased credits pay for model requests now: overage is on, or the account has no plan or trial (with\nno allowance to keep within, buying credits is how it pays). Never while they are on hold."
           },
           "resetsAt": {
             "type": [

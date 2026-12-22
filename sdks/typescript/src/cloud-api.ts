@@ -99,12 +99,14 @@ export class CloudApi extends Transport {
     return this.request("GET", `/api/v1/billing/budgets`, { query, binaryBody: false, binaryResponse: false, ...options });
   }
   /** POST /api/v1/billing/budgets */
-  createBudget(body: T.CreateBudgetRequest, options: RequestOptions = {}): Promise<T.BudgetDto> {
-    return this.request("POST", `/api/v1/billing/budgets`, { body, contentType: "application/json", binaryBody: false, binaryResponse: false, ...options });
+  createBudget(body: T.CreateBudgetRequest, query: T.CreateBudgetQuery | RequestOptions = {}, options: RequestOptions = {}): Promise<T.BudgetDto> {
+    if ('signal' in query || 'headers' in query || 'timeoutMs' in query) { options = { ...query, ...options }; query = {}; }
+    return this.request("POST", `/api/v1/billing/budgets`, { body, query, contentType: "application/json", binaryBody: false, binaryResponse: false, ...options });
   }
   /** DELETE /api/v1/billing/budgets/{id} */
-  deleteBudget(id: string, options: RequestOptions = {}): Promise<void> {
-    return this.request("DELETE", `/api/v1/billing/budgets/${this.segment(id)}`, { binaryBody: false, binaryResponse: false, ...options });
+  deleteBudget(id: string, query: T.DeleteBudgetQuery | RequestOptions = {}, options: RequestOptions = {}): Promise<void> {
+    if ('signal' in query || 'headers' in query || 'timeoutMs' in query) { options = { ...query, ...options }; query = {}; }
+    return this.request("DELETE", `/api/v1/billing/budgets/${this.segment(id)}`, { query, binaryBody: false, binaryResponse: false, ...options });
   }
   /** POST /api/v1/billing/checkout */
   billingCheckout(body: T.CheckoutRequest, options: RequestOptions = {}): Promise<T.CheckoutResponse> {
@@ -206,6 +208,10 @@ export class CloudApi extends Transport {
   revokeDevice(id: string, options: RequestOptions = {}): Promise<void> {
     return this.request("DELETE", `/api/v1/devices/${this.segment(id)}`, { binaryBody: false, binaryResponse: false, ...options });
   }
+  /** POST /api/v1/install-link */
+  installLink(body: T.InstallLinkRequest, options: RequestOptions = {}): Promise<T.InstallLinkResponse> {
+    return this.request("POST", `/api/v1/install-link`, { body, contentType: "application/json", binaryBody: false, binaryResponse: false, ...options });
+  }
   /** POST /api/v1/invitations/accept */
   acceptInvitation(body: T.AcceptInvitationRequest, options: RequestOptions = {}): Promise<T.AccountDto> {
     return this.request("POST", `/api/v1/invitations/accept`, { body, contentType: "application/json", binaryBody: false, binaryResponse: false, ...options });
@@ -218,6 +224,10 @@ export class CloudApi extends Transport {
   uploadArtifact(body: Uint8Array, query: T.UploadArtifactQuery = {}, options: RequestOptions = {}): Promise<T.UploadArtifactResponse> {
     return this.request("POST", `/api/v1/marketplace/artifacts`, { body, query, contentType: "application/zip", binaryBody: true, binaryResponse: false, ...options });
   }
+  /** GET /api/v1/marketplace/browse */
+  browseResources(query: T.BrowseResourcesQuery = {}, options: RequestOptions = {}): Promise<T.MarketplaceBrowseDto> {
+    return this.request("GET", `/api/v1/marketplace/browse`, { query, binaryBody: false, binaryResponse: false, ...options });
+  }
   /** GET /api/v1/marketplace/collections */
   listCollections(query: T.ListCollectionsQuery = {}, options: RequestOptions = {}): Promise<T.Page_CollectionRefDto> {
     return this.request("GET", `/api/v1/marketplace/collections`, { query, binaryBody: false, binaryResponse: false, ...options });
@@ -226,9 +236,17 @@ export class CloudApi extends Transport {
   getCollection(slug: string, query: T.GetCollectionQuery = {}, options: RequestOptions = {}): Promise<T.CollectionDto> {
     return this.request("GET", `/api/v1/marketplace/collections/${this.segment(slug)}`, { query, binaryBody: false, binaryResponse: false, ...options });
   }
+  /** POST /api/v1/marketplace/deploy-keys */
+  createDeployKey(body: T.CreateDeployKeyRequest, query: T.CreateDeployKeyQuery = {}, options: RequestOptions = {}): Promise<T.DeployKeyDto> {
+    return this.request("POST", `/api/v1/marketplace/deploy-keys`, { body, query, contentType: "application/json", binaryBody: false, binaryResponse: false, ...options });
+  }
   /** GET /api/v1/marketplace/publishers/{slug} */
   getPublisher(slug: string, query: T.GetPublisherQuery = {}, options: RequestOptions = {}): Promise<T.PublisherPageDto> {
     return this.request("GET", `/api/v1/marketplace/publishers/${this.segment(slug)}`, { query, binaryBody: false, binaryResponse: false, ...options });
+  }
+  /** GET /api/v1/marketplace/publishers/{slug}/{kind}/{resource} */
+  getPublisherResource(slug: string, kind: string, resource: string, options: RequestOptions = {}): Promise<T.ResourceDetailDto> {
+    return this.request("GET", `/api/v1/marketplace/publishers/${this.segment(slug)}/${this.segment(kind)}/${this.segment(resource)}`, { binaryBody: false, binaryResponse: false, ...options });
   }
   /** GET /api/v1/marketplace/resources */
   listResources(query: T.ListResourcesQuery = {}, options: RequestOptions = {}): Promise<T.Page_ResourceSummaryDto> {
@@ -242,9 +260,29 @@ export class CloudApi extends Transport {
   downloadMarketplaceArtifact(id: string, query: T.DownloadMarketplaceArtifactQuery = {}, options: RequestOptions = {}): Promise<Uint8Array> {
     return this.request("GET", `/api/v1/marketplace/resources/${this.segment(id)}/artifact`, { query, binaryBody: false, binaryResponse: true, ...options });
   }
+  /** PUT /api/v1/marketplace/resources/{id}/icon */
+  setResourceIcon(id: string, body: T.SetResourceIconBody, query: T.SetResourceIconQuery = {}, options: RequestOptions = {}): Promise<T.ResourceIconDto> {
+    return this.request("PUT", `/api/v1/marketplace/resources/${this.segment(id)}/icon`, { body, query, contentType: "image/jpeg", binaryBody: false, binaryResponse: false, ...options });
+  }
+  /** DELETE /api/v1/marketplace/resources/{id}/icon */
+  removeResourceIcon(id: string, query: T.RemoveResourceIconQuery = {}, options: RequestOptions = {}): Promise<void> {
+    return this.request("DELETE", `/api/v1/marketplace/resources/${this.segment(id)}/icon`, { query, binaryBody: false, binaryResponse: false, ...options });
+  }
+  /** GET /api/v1/marketplace/resources/{id}/icon/{sha256} */
+  getResourceIcon(id: string, sha256: string, options: RequestOptions = {}): Promise<(Array<number> | T.HttpRedirect)> {
+    return this.request("GET", `/api/v1/marketplace/resources/${this.segment(id)}/icon/${this.segment(sha256)}`, { redirectResponse: true, binaryBody: false, binaryResponse: false, ...options });
+  }
   /** GET /api/v1/marketplace/resources/{id}/install-manifest */
   installManifest(id: string, query: T.InstallManifestQuery = {}, options: RequestOptions = {}): Promise<T.InstallManifestDto> {
     return this.request("GET", `/api/v1/marketplace/resources/${this.segment(id)}/install-manifest`, { query, binaryBody: false, binaryResponse: false, ...options });
+  }
+  /** PATCH /api/v1/marketplace/resources/{id}/source */
+  updateResourceSource(id: string, body: T.UpdateSourceRequest, query: T.UpdateResourceSourceQuery = {}, options: RequestOptions = {}): Promise<T.ResourceSourceDto> {
+    return this.request("PATCH", `/api/v1/marketplace/resources/${this.segment(id)}/source`, { body, query, contentType: "application/json", binaryBody: false, binaryResponse: false, ...options });
+  }
+  /** POST /api/v1/marketplace/resources/{id}/source/sync */
+  syncResourceSource(id: string, query: T.SyncResourceSourceQuery = {}, options: RequestOptions = {}): Promise<T.ResourceSourceDto> {
+    return this.request("POST", `/api/v1/marketplace/resources/${this.segment(id)}/source/sync`, { query, binaryBody: false, binaryResponse: false, ...options });
   }
   /** GET /api/v1/marketplace/resources/{id}/versions */
   listResourceVersions(id: string, options: RequestOptions = {}): Promise<T.Items_VersionSummaryDto> {
@@ -402,6 +440,10 @@ export class CloudApi extends Transport {
   downloadReleaseArtifact(id: string, options: RequestOptions = {}): Promise<Uint8Array> {
     return this.request("GET", `/api/v1/releases/artifacts/${this.segment(id)}`, { binaryBody: false, binaryResponse: true, ...options });
   }
+  /** GET /api/v1/releases/download/{id} */
+  countedReleaseDownload(id: string, query: T.CountedReleaseDownloadQuery = {}, options: RequestOptions = {}): Promise<T.HttpRedirect> {
+    return this.request("GET", `/api/v1/releases/download/${this.segment(id)}`, { query, redirectResponse: true, binaryBody: false, binaryResponse: false, ...options });
+  }
   /** GET /api/v1/releases/history */
   releaseHistory(query: T.ReleaseHistoryQuery = {}, options: RequestOptions = {}): Promise<Array<T.ReleasePublication>> {
     return this.request("GET", `/api/v1/releases/history`, { query, binaryBody: false, binaryResponse: false, ...options });
@@ -545,6 +587,10 @@ export class CloudApi extends Transport {
   /** POST /api/v1/telemetry/usage */
   reportUsage(body: T.UsageReportRequest, options: RequestOptions = {}): Promise<T.UsageReportResponse> {
     return this.request("POST", `/api/v1/telemetry/usage`, { body, contentType: "application/json", binaryBody: false, binaryResponse: false, ...options });
+  }
+  /** GET /api/v1/visitor */
+  visitor(options: RequestOptions = {}): Promise<T.VisitorResponse> {
+    return this.request("GET", `/api/v1/visitor`, { binaryBody: false, binaryResponse: false, ...options });
   }
   /** GET /api/v1/workspaces */
   listWorkspaces(query: T.ListWorkspacesQuery = {}, options: RequestOptions = {}): Promise<T.Page_WorkspaceDto> {
@@ -710,6 +756,14 @@ export class CloudApi extends Transport {
   healthz(options: RequestOptions = {}): Promise<T.HealthResponse> {
     return this.request("GET", `/healthz`, { binaryBody: false, binaryResponse: false, ...options });
   }
+  /** GET /install-router.ps1 */
+  releaseInstallRouterPs1(options: RequestOptions = {}): Promise<string> {
+    return this.request("GET", `/install-router.ps1`, { textResponse: true, binaryBody: false, binaryResponse: false, ...options });
+  }
+  /** GET /install-router.sh */
+  releaseInstallRouterSh(options: RequestOptions = {}): Promise<string> {
+    return this.request("GET", `/install-router.sh`, { textResponse: true, binaryBody: false, binaryResponse: false, ...options });
+  }
   /** GET /install.ps1 */
   releaseInstallPs1(options: RequestOptions = {}): Promise<string> {
     return this.request("GET", `/install.ps1`, { textResponse: true, binaryBody: false, binaryResponse: false, ...options });
@@ -741,6 +795,14 @@ export class CloudApi extends Transport {
   /** POST /internal/ops/reports/ai-output/{id}/resolve */
   internalResolveAiOutputReport(id: string, body: T.ResolveAiOutputReportRequest, options: RequestOptions = {}): Promise<T.AiOutputReportOpsDto> {
     return this.request("POST", `/internal/ops/reports/ai-output/${this.segment(id)}/resolve`, { body, contentType: "application/json", binaryBody: false, binaryResponse: false, ...options });
+  }
+  /** GET /internal/ops/telemetry/failures */
+  internalUsageFailures(query: T.InternalUsageFailuresQuery = {}, options: RequestOptions = {}): Promise<T.UsageFailuresResponse> {
+    return this.request("GET", `/internal/ops/telemetry/failures`, { query, binaryBody: false, binaryResponse: false, ...options });
+  }
+  /** GET /internal/ops/telemetry/tool-errors */
+  internalUsageToolErrors(query: T.InternalUsageToolErrorsQuery = {}, options: RequestOptions = {}): Promise<T.UsageToolErrorsResponse> {
+    return this.request("GET", `/internal/ops/telemetry/tool-errors`, { query, binaryBody: false, binaryResponse: false, ...options });
   }
   /** GET /internal/ops/telemetry/usage */
   internalUsageSummary(query: T.InternalUsageSummaryQuery = {}, options: RequestOptions = {}): Promise<T.UsageOpsResponse> {
@@ -785,6 +847,10 @@ export class CloudApi extends Transport {
   /** POST /oauth/authorize */
   oauthAuthorizePost(body: T.ConsentDecisionRequest, options: RequestOptions = {}): Promise<(T.ConsentDecisionResponse | T.HttpRedirect)> {
     return this.request("POST", `/oauth/authorize`, { body, contentType: "application/json", redirectResponse: true, binaryBody: false, binaryResponse: false, ...options });
+  }
+  /** POST /oauth/authorize/switch */
+  oauthAuthorizeSwitch(body: T.ConsentSwitchRequest, options: RequestOptions = {}): Promise<T.HttpRedirect> {
+    return this.request("POST", `/oauth/authorize/switch`, { body, contentType: "application/json", redirectResponse: true, binaryBody: false, binaryResponse: false, ...options });
   }
   /** POST /oauth/device_authorization */
   oauthDeviceAuthorization(body: T.OauthDeviceAuthorizationBody, options: RequestOptions = {}): Promise<T.DeviceAuthorizationResponse> {
