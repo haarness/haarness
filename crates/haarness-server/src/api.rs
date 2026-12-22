@@ -2201,6 +2201,33 @@ const SEARCH_SKIPS: [&str; 8] = [
     ".next",
 ];
 
+/// The order a search walks a folder's entries in: first what the query (in
+/// lower case) names, on the way to it (`node_modules`, then
+/// `node_modules/react` for `node_modules/react/index`) or as far as it is
+/// typed, then by name. The walk ends after so many entries, and a disk may
+/// list a folder in any order (Linux's do), so a file whose path is typed out
+/// could be left out in a big folder.
+fn search_order(
+    workspace: &std::path::Path,
+    needle: &str,
+) -> impl Fn(&std::path::Path, &std::path::Path) -> std::cmp::Ordering + Send + Sync + 'static {
+    let (workspace, needle) = (workspace.to_path_buf(), needle.to_owned());
+    let rank = move |path: &std::path::Path| {
+        let path = path
+            .strip_prefix(&workspace)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .replace('\\', "/")
+            .to_ascii_lowercase();
+        match needle.strip_prefix(&path) {
+            Some(rest) if rest.is_empty() || rest.starts_with('/') => 0,
+            _ if path.starts_with(&needle) => 1,
+            _ => 2,
+        }
+    };
+    move |a, b| rank(a).cmp(&rank(b)).then_with(|| a.cmp(b))
+}
+
 /// Fuzzy workspace file search for @-mention completion: ignore-aware walk,
 /// subsequence scoring, best matches first.
 async fn search_files(
@@ -2251,6 +2278,7 @@ async fn search_files(
             .require_git(false)
             .parents(!alone)
             .max_depth(Some(12))
+            .sort_by_file_path(search_order(&workspace, &needle))
             .filter_entry(move |entry| {
                 !(!in_git
                     && entry.depth() > 0

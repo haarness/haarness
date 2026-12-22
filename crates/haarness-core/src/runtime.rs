@@ -29207,6 +29207,25 @@ mod tests {
     #[test]
     fn a_chat_s_own_temp_folder_is_no_folder_outside_the_project() {
         use crate::{PermissionDecision, PermissionEngine, PermissionRule};
+        const NAME: &str =
+            "runtime::tests::a_chat_s_own_temp_folder_is_no_folder_outside_the_project";
+        // The lines read without the chat's folder take `$TMPDIR` from the
+        // server's environment. macOS gives every program one, Linux often
+        // none, so there the test runs again in a process that has it.
+        if std::env::var_os("TMPDIR").is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME, "--nocapture"])
+                .env("TMPDIR", std::env::temp_dir())
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
         let root = std::env::temp_dir().join(format!("haarness-own-temp-{}", uuid::Uuid::now_v7()));
         let workspace = root.join("project");
         std::fs::create_dir_all(&workspace).unwrap();

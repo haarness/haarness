@@ -669,6 +669,16 @@ mod tests {
         fs::write(path, text).unwrap();
     }
 
+    /// How long a process opening `workspace` is held by the look for where
+    /// earlier keys were used, without what it does next: a debug build on
+    /// Linux takes seconds to set up every provider.
+    fn held(paths: &Paths, workspace: &Path) -> Duration {
+        let config = crate::load_config(paths, workspace, true).unwrap();
+        let started = std::time::Instant::now();
+        current(paths, workspace, &config).unwrap();
+        started.elapsed()
+    }
+
     /// The registry a server builds for `workspace`, its local runtimes left
     /// out, and the fence it used.
     async fn providers(paths: &Paths, workspace: &Path) -> (NativeProviderRegistry, KeyFence) {
@@ -1041,20 +1051,16 @@ mod tests {
         let project_c = define("project-c", &c);
         manager.register_local(&project_c).unwrap();
 
-        let started = std::time::Instant::now();
+        let first = held(&paths, &project_a);
+        assert!(first < Duration::from_secs(4), "{first:?}");
         let (_, fence) = providers(&paths, &project_a).await;
-        assert!(
-            started.elapsed() < Duration::from_secs(4),
-            "{:?}",
-            started.elapsed()
-        );
         assert!(!fence.withholds("team"), "{fence:?}");
-        let started = std::time::Instant::now();
-        let (registry, fence) = providers(&paths, &project_b).await;
+        let second = held(&paths, &project_b);
         assert!(
-            started.elapsed() < Duration::from_millis(800),
-            "only the first look waits"
+            second < Duration::from_millis(800),
+            "only the first look waits: {second:?}"
         );
+        let (registry, fence) = providers(&paths, &project_b).await;
         assert!(!fence.withholds("team"), "{fence:?}");
         use_provider(&registry, "team").await;
         assert!(
