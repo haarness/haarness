@@ -259,7 +259,7 @@ def main():
                 return {item['data'].get('name') for item in items[since:] if item['data']['type'] == 'tool_call'}
 
             items = turn('The unit tests in the folder '+folder+' fail. From that folder run `python3 -m unittest discover -s tests -t .` with the bash tool, '
-                         'find the bug in the shop package (grep or read the code), and fix the code, not the tests. Run the tests again; when they pass, reply with the word FIXED.', 'FIXED')
+                         'find the bug in the shop package (grep or read the code), and fix the code, not the tests, with your file editing tool, not a shell command. Run the tests again; when they pass, reply with the word FIXED.', 'FIXED')
             first = kinds(items, 0)
             passed, output = unit_tests()
             assert passed, 'Tests still fail after the fix: '+output

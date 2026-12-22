@@ -11,6 +11,8 @@ mod diff;
 mod diffview;
 mod escapes;
 mod file_search;
+#[cfg(unix)]
+mod hangup;
 mod highlight;
 mod input;
 mod input_queue;
@@ -737,6 +739,8 @@ async fn run_with_client(
         std::future::pending::<()>().await
     };
     tokio::pin!(shutdown);
+    #[cfg(unix)]
+    let hangup_watch = hangup::watch();
     // First frame paints everything; afterwards the native renderer's cell
     // diffing suppresses unchanged output. Resize forces a full repaint.
     let mut force_redraw = true;
@@ -1358,6 +1362,8 @@ async fn run_with_client(
             },
         }
     }
+    #[cfg(unix)]
+    drop(hangup_watch);
     if app.is_untouched_session() {
         let id = app.thread.id;
         // Leaving must stay instant; a slow daemon just keeps the row.
