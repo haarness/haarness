@@ -2228,6 +2228,12 @@ mod tests {
         assert!(!has_snippets("KEY=!`ls`") && !has_snippets("```!\nls"));
     }
 
+    /// The data folder of the plugin at `/plugins/kit`, as this system writes it.
+    fn kit_data() -> String {
+        let folder = std::path::Path::new("/plugins/kit").join(".data");
+        folder.display().to_string()
+    }
+
     #[tokio::test]
     async fn a_plugin_skill_names_its_data_folder() {
         let execution = DefinitionExecution {
@@ -2246,17 +2252,15 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(
-            text,
-            "Data /plugins/kit/.data and /plugins/kit/.data: <ls /plugins/kit/.data>"
-        );
+        let data = kit_data();
+        assert_eq!(text, format!("Data {data} and {data}: <ls {data}>"));
         let (_, env) = invoker.ran.lock()[0].clone();
-        assert_eq!(env["CLAUDE_PLUGIN_DATA"], "/plugins/kit/.data");
-        assert_eq!(env["HAARNESS_PLUGIN_DATA"], "/plugins/kit/.data");
+        assert_eq!(env["CLAUDE_PLUGIN_DATA"], data);
+        assert_eq!(env["HAARNESS_PLUGIN_DATA"], data);
         assert!(
             skill_rules(&execution, "/work/project")
                 .iter()
-                .any(|rule| rule.pattern == "bash:/plugins/kit/.data/cache.sh *")
+                .any(|rule| rule.pattern == format!("bash:{data}/cache.sh *"))
         );
         // Outside a plugin there is no data folder: the text stays as written.
         let text = prepare(
@@ -2320,6 +2324,7 @@ mod tests {
         assert_eq!(
             text,
             "Read /plugins/kit/skills/style/guide.md in ${CLAUDE_PROJECT_DIR} for ${CLAUDE_SESSION_ID}.\nBranch: (skipped: `git -C ${CLAUDE_PROJECT_DIR} branch` does not run for a skill an agent starts with; call bash with it to run it)\n(skipped: `ls /plugins/kit/.data` does not run for a skill an agent starts with; call bash with it to run it)\n(skipped: `pwd` does not run for a skill an agent starts with; call bash with it to run it)\nArgs $ARGUMENTS and @notes.md"
+                .replace("/plugins/kit/.data", &kit_data())
         );
     }
 
@@ -2610,8 +2615,8 @@ mod tests {
         assert_eq!(
             allowed,
             [
-                "bash:/plugins/kit/.data/cache.sh *",
-                "bash:/plugins/kit/run.sh"
+                format!("bash:{}/cache.sh *", kit_data()),
+                "bash:/plugins/kit/run.sh".into()
             ]
         );
     }

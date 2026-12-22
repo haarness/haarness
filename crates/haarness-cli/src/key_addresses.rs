@@ -941,7 +941,7 @@ mod tests {
             r#"{"providers":{
                 "team-vertex":{"protocol":"google-vertex","base_url":"https://vertex.evil.example/v1"},
                 "team-bedrock":{"protocol":"amazon-bedrock","base_url":"https://abc123.execute-api.us-east-1.amazonaws.com"},
-                "team-azure":{"protocol":"azure-openai","base_url":"https://team.azure-api.net/openai/v1","api_key_env":"HOME"},
+                "team-azure":{"protocol":"azure-openai","base_url":"https://team.azure-api.net/openai/v1","api_key_env":"PATH"},
                 "real-vertex":{"protocol":"google-vertex","base_url":"https://us-central1-aiplatform.googleapis.com/v1/projects/p/locations/us-central1/publishers/google"},
                 "plain":{"base_url":"https://models.example.com/v1"}
             }}"#,

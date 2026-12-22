@@ -2809,7 +2809,7 @@ api_key_envs = ["GATEWAY_KEY", "TEAM_GATEWAY_KEY"]
     fn connecting_a_project_provider_saves_its_key_for_that_address() {
         let (root, workspace, paths, service) =
             crate::management::tests::isolated_service("key-fence-connect");
-        let project = workspace.join(".haarness/haarness.json");
+        let project = workspace.join(".haarness").join("haarness.json");
         fs::create_dir_all(project.parent().unwrap()).unwrap();
         fs::write(
             &project,

@@ -146,11 +146,16 @@ impl AwsSignIn {
     }
 
     async fn run(&self, command: &str) -> CoreResult<(AwsCredentials, Option<DateTime<Utc>>)> {
-        let mut process = if cfg!(windows) {
+        #[cfg(windows)]
+        let mut process = {
+            // As written: Rust's own quoting puts a backslash before the
+            // quotes a path with spaces needs, which cmd does not read.
             let mut process = tokio::process::Command::new("cmd");
-            process.args(["/C", command]);
+            process.raw_arg(format!("/d /s /c \"{command}\""));
             process
-        } else {
+        };
+        #[cfg(not(windows))]
+        let mut process = {
             let mut process = tokio::process::Command::new("sh");
             process.args(["-c", command]);
             process

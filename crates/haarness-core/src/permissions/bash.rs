@@ -11639,7 +11639,9 @@ mod readings {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    // On Windows `/tmp/x` is no absolute path, so deleting it asks.
     #[test]
+    #[cfg_attr(windows, ignore = "the paths are Unix ones")]
     fn a_line_that_only_takes_paths_away_cleans_up() {
         let workspace = workspace();
         for command in [
