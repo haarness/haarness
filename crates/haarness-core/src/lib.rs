@@ -77,8 +77,8 @@ pub use prompts::{PromptFile, PromptMode, PromptName, Prompts};
 pub use runtime::{
     AgentRuntime, ContextUsage, DirectToolResult, EmptyToolRegistry, FailureKind, PROMPT_BLOCKED,
     ResourceMentionPolicy, SUBAGENT_TASK_DESCRIPTION, StaticProviderRegistry, embedded_ipv4,
-    is_stream_cut, prompt_blocked, refusal_reason, shorten_title, webfetch_address,
-    webfetch_redirect_verdict,
+    is_stream_cut, on_this_computer_or_network, prompt_blocked, refusal_reason, shorten_title,
+    webfetch_address, webfetch_redirect_verdict,
 };
 pub use stream_limits::{
     DEFAULT_RESPONSE_TOTAL, DEFAULT_STREAM_IDLE, StreamLimits, response_timeout, stream_stall,

@@ -10908,6 +10908,37 @@ async fn interrupting_an_idle_root_stops_its_still_running_background_tree() {
     );
 }
 
+/// A Stop that comes after its turn completed (a person's click as the
+/// answer arrives) leaves the turn completed: only an unfinished turn is
+/// interrupted.
+#[tokio::test]
+async fn a_stop_after_its_turn_completed_leaves_it_completed() {
+    let workspace = std::env::temp_dir();
+    let (runtime, _) = p0_runtime(&workspace, true);
+    let thread = runtime
+        .create_thread(CreateThreadRequest {
+            provider: Some("echo".into()),
+            model: Some("echo-1".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let turn = runtime
+        .start_turn(thread.id, turn_request("hello"))
+        .await
+        .unwrap();
+    assert_eq!(
+        wait_done(&runtime, &turn).await.status,
+        TurnStatus::Completed
+    );
+    let stopped = runtime.interrupt(turn.id).await.unwrap();
+    assert_eq!(stopped.status, TurnStatus::Completed);
+    assert_eq!(
+        runtime.turn(turn.id).await.unwrap().status,
+        TurnStatus::Completed
+    );
+}
+
 #[tokio::test]
 async fn completed_task_id_continues_the_same_durable_child_session() {
     let workspace = std::env::temp_dir();

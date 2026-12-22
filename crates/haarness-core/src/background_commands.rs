@@ -40,6 +40,8 @@ use crate::{CoreError, CoreResult, ExecutionSettings, ToolOutput};
 
 /// How long an ended command stays listed.
 pub(crate) const ENDED_KEPT: Duration = Duration::from_secs(10 * 60);
+/// The longest wait `bash_output` takes, in seconds; a longer one is cut to it.
+pub const MAX_WAIT_SECONDS: u64 = 300;
 /// What a command keeps of its output in memory: its end.
 pub const OUTPUT_TAIL_KEPT: usize = 64 * 1024;
 /// What a command in the background, or one without a deadline, saves of its
@@ -1727,6 +1729,20 @@ fn moved_output(entry: &CommandEntry) -> ToolOutput {
     }
 }
 
+/// The regular expression a wait's `pattern` is. One that is no valid
+/// regular expression (`Listening on (http`) is the text it spells, which is
+/// what a model that writes one looks for.
+fn line_pattern(pattern: &str) -> CoreResult<regex::Regex> {
+    let build = |pattern: &str| {
+        regex::RegexBuilder::new(pattern)
+            .size_limit(1 << 20)
+            .build()
+    };
+    build(pattern)
+        .or_else(|_| build(&regex::escape(pattern)))
+        .map_err(|error| CoreError::Invalid(format!("pattern cannot be matched: {error}")))
+}
+
 /// What a wait in `bash_output` waits for.
 #[derive(Debug)]
 enum Until {
@@ -1754,11 +1770,12 @@ pub(crate) async fn bash_output(
                 "no command {id} in this chat; call bash_output without an id to list them"
             ))
         })?;
+    // Longer waits than the longest wait it takes wait that long.
     let wait = arguments
         .get("wait_seconds")
         .and_then(serde_json::Value::as_u64)
         .unwrap_or(0)
-        .min(300);
+        .min(MAX_WAIT_SECONDS);
     let until = match arguments
         .get("until")
         .and_then(serde_json::Value::as_str)
@@ -1769,23 +1786,19 @@ pub(crate) async fn bash_output(
                 .get("quiet_seconds")
                 .and_then(serde_json::Value::as_u64)
                 .unwrap_or(5)
-                .clamp(1, 300),
+                .clamp(1, MAX_WAIT_SECONDS),
         )),
         "match" => {
             let pattern = arguments
                 .get("pattern")
                 .and_then(serde_json::Value::as_str)
-                .ok_or_else(|| CoreError::Invalid("until=match needs a pattern".into()))?;
-            Until::Match(
-                regex::RegexBuilder::new(pattern)
-                    .size_limit(1 << 20)
-                    .build()
-                    .map_err(|error| {
-                        CoreError::Invalid(format!(
-                            "pattern is not a valid regular expression: {error}"
-                        ))
-                    })?,
-            )
+                .filter(|pattern| !pattern.is_empty())
+                .ok_or_else(|| {
+                    CoreError::Invalid(
+                        "until=match needs a pattern: the text, or a regular expression, of the line to wait for".into(),
+                    )
+                })?;
+            Until::Match(line_pattern(pattern)?)
         }
         _ => Until::Exit,
     };
@@ -1848,6 +1861,11 @@ pub(crate) async fn bash_output(
             }
             (Until::Match(_), None) => "No line matched before it ended.".into(),
             (Until::Quiet(_), Some(_)) => "It printed nothing for the quiet time.".into(),
+            // A server or a watcher never ends by itself: waiting for its end
+            // again only waits longer.
+            (Until::Exit, _) if info.state.is_live() => format!(
+                "Still running after waiting {wait}s. If it is a server or a watcher, it runs until it is stopped: to know it is ready, wait with until=match and a pattern of the line it prints then, or until=quiet."
+            ),
             (_, _) if info.state.is_live() => format!("Still running after waiting {wait}s."),
             _ => "It ended.".into(),
         };
@@ -1982,6 +2000,143 @@ async fn search(
         }
         at = next.max(page.start + 1);
     }
+}
+
+/// What `bash_output` (`name`) or `bash_stop` answers about command `id`
+/// that is no longer followed here (it ended more than [`ENDED_KEPT`] ago,
+/// or Haarness has restarted since it ran) from the chat's record `items`:
+/// how it ended and the end of its output, or, for one that ran in the
+/// foreground, that its call's result holds what it printed. `None` when
+/// the chat has no record of it.
+pub(crate) fn recorded_answer(
+    name: &str,
+    id: &str,
+    items: &[haarness_protocol::Item],
+) -> Option<ToolOutput> {
+    use haarness_protocol::ItemData;
+    let command_line = |call_id: &str| {
+        let (call, step) = match call_id.rsplit_once(':') {
+            Some((call, step)) if step.parse::<usize>().is_ok() => {
+                (call, step.parse::<usize>().ok())
+            }
+            _ => (call_id, None),
+        };
+        items.iter().find_map(|item| match &item.data {
+            ItemData::ToolCall {
+                call_id, arguments, ..
+            } if call_id == call => match step {
+                Some(step) => arguments["tool_calls"][step]["parameters"]["command"].as_str(),
+                None => arguments["command"].as_str(),
+            }
+            .map(command_label),
+            _ => None,
+        })
+    };
+    let recorded = items.iter().rev().find_map(|item| match &item.data {
+        ItemData::CommandState {
+            call_id,
+            command_id,
+            state,
+            exit_code,
+            signal,
+            tail,
+            started_at,
+            ended_at,
+            ..
+        } if command_id == id => Some((
+            call_id,
+            *state,
+            *exit_code,
+            signal,
+            tail,
+            *started_at,
+            *ended_at,
+        )),
+        _ => None,
+    });
+    if let Some((call_id, state, exit_code, signal, tail, started_at, ended_at)) = recorded {
+        let ran = ended_at
+            .and_then(|ended| (ended - started_at).to_std().ok())
+            .map(|ran| format!(" after {}", spoken_duration(ran)))
+            .unwrap_or_default();
+        let how = match (state, exit_code, signal) {
+            (ShellCommandState::Exited, Some(0), _) => format!("completed{ran}"),
+            (ShellCommandState::Exited, Some(code), _) => format!("exited with code {code}{ran}"),
+            (ShellCommandState::Exited, None, Some(signal)) => format!("was ended by {signal}{ran}"),
+            (ShellCommandState::TimedOut, ..) => format!("ran out of time and was stopped{ran}"),
+            (ShellCommandState::Stopped, ..) => format!("was stopped{ran}"),
+            (ShellCommandState::Interrupted, ..) => {
+                "was cut off: Haarness stopped while it ran, and it was not started again".into()
+            }
+            (ShellCommandState::Running | ShellCommandState::Stopping, ..) => {
+                "was running when it was last recorded, and is no longer followed: Haarness has restarted since".into()
+            }
+            _ => format!("ended{ran}"),
+        };
+        let ago = ended_at
+            .and_then(|ended| (Utc::now() - ended).to_std().ok())
+            .map(|ago| format!(" It ended {} ago.", spoken_duration(ago)))
+            .unwrap_or_default();
+        let line = command_line(call_id)
+            .map(|line| format!(" `{line}`"))
+            .unwrap_or_default();
+        let output = if tail.is_empty() {
+            "It printed nothing that was kept.".to_owned()
+        } else {
+            format!("Only the end of its output is kept:\n{tail}")
+        };
+        let text = if name == "bash_stop" {
+            format!("Command {id}{line} had already ended: it {how}.{ago}")
+        } else {
+            format!("Command {id}{line} {how}.{ago}\n{output}")
+        };
+        return Some(ToolOutput {
+            text,
+            metadata: json!({"recorded": {"id": id, "state": state, "exitCode": exit_code}}),
+        });
+    }
+    // A command that ran in the foreground: its call's result is its answer.
+    let call = items.iter().find_map(|item| match &item.data {
+        ItemData::ToolResult {
+            call_id, metadata, ..
+        } if metadata["command"]["id"].as_str() == Some(id) => Some(call_id.clone()),
+        _ => None,
+    })?;
+    let line = command_line(&call)
+        .map(|line| format!(" `{line}`"))
+        .unwrap_or_default();
+    Some(ToolOutput {
+        text: if name == "bash_stop" {
+            format!(
+                "Command {id}{line} ran in the foreground and has ended; there is nothing to stop."
+            )
+        } else {
+            format!(
+                "Command {id}{line} ran in the foreground and has ended: the result of the bash call that ran it holds its output and exit code."
+            )
+        },
+        metadata: json!({"recorded": {"id": id, "foreground": true}}),
+    })
+}
+
+/// The refusal of an id this chat has no command or record of, with the
+/// commands it has, so the model can go on without listing them first.
+pub(crate) fn unknown_command(id: &str, commands: &[ShellCommandInfo]) -> CoreError {
+    let listed = if commands.is_empty() {
+        "This chat has no commands running or recently ended.".to_owned()
+    } else {
+        format!(
+            "This chat's commands are:\n{}",
+            commands
+                .iter()
+                .map(|info| format!("{} — {}", info.id, state_line(info)))
+                .collect::<Vec<_>>()
+                .join("\n")
+        )
+    };
+    CoreError::Invalid(format!(
+        "There is no command {id} in this chat: use the id a bash result gave. {listed}"
+    ))
 }
 
 /// One line on where a command is.
@@ -2192,6 +2347,115 @@ mod tests {
             std::env::temp_dir().join(format!("haarness-command-output-{}", uuid::Uuid::now_v7()));
         std::fs::create_dir_all(&path).unwrap();
         Fixture(path)
+    }
+
+    fn item(
+        thread: ThreadId,
+        sequence: u64,
+        data: haarness_protocol::ItemData,
+    ) -> haarness_protocol::Item {
+        haarness_protocol::Item {
+            id: haarness_protocol::ItemId::new(),
+            thread_id: thread,
+            turn_id: None,
+            sequence,
+            data,
+            created_at: Utc::now(),
+        }
+    }
+
+    /// A command no longer followed (ended long ago, or before a restart)
+    /// is answered from the chat's record, not refused as unknown, and the
+    /// chat's last checkpoint of it says how it ended.
+    #[test]
+    fn a_command_no_longer_followed_is_answered_from_the_chats_record() {
+        use haarness_protocol::ItemData;
+        let thread = ThreadId::new();
+        let started = Utc::now() - chrono::Duration::minutes(30);
+        let state = |state, exit_code, tail: &str, ended| ItemData::CommandState {
+            call_id: "call_1".into(),
+            command_id: "cmd_7".into(),
+            state,
+            exit_code,
+            signal: None,
+            tail: tail.into(),
+            started_at: started,
+            ended_at: ended,
+            moved_by: None,
+        };
+        let items = vec![
+            item(
+                thread,
+                1,
+                ItemData::ToolCall {
+                    call_id: "call_1".into(),
+                    name: "bash".into(),
+                    arguments: json!({"command": "npm test", "run_in_background": true}),
+                    provider_metadata: serde_json::Value::Null,
+                },
+            ),
+            item(thread, 2, state(ShellCommandState::Running, None, "", None)),
+            item(
+                thread,
+                3,
+                state(
+                    ShellCommandState::Exited,
+                    Some(1),
+                    "1 failing",
+                    Some(started + chrono::Duration::seconds(42)),
+                ),
+            ),
+        ];
+        let read = recorded_answer("bash_output", "cmd_7", &items).unwrap();
+        assert!(
+            read.text
+                .starts_with("Command cmd_7 `npm test` exited with code 1 after 42s.")
+                && read
+                    .text
+                    .ends_with("Only the end of its output is kept:\n1 failing"),
+            "{}",
+            read.text
+        );
+        let stop = recorded_answer("bash_stop", "cmd_7", &items).unwrap();
+        assert!(stop.text.contains("had already ended"), "{}", stop.text);
+        // One that ran in the foreground has its answer in its call's result.
+        let foreground = vec![item(
+            thread,
+            1,
+            ItemData::ToolResult {
+                call_id: "call_2".into(),
+                name: "bash".into(),
+                output: "ok".into(),
+                is_error: false,
+                metadata: json!({"command": {"id": "cmd_9"}}),
+            },
+        )];
+        assert!(
+            recorded_answer("bash_output", "cmd_9", &foreground)
+                .unwrap()
+                .text
+                .contains("ran in the foreground and has ended")
+        );
+        assert!(recorded_answer("bash_output", "cmd_8", &items).is_none());
+        // An id the chat never had is refused with the commands it has.
+        let refused = unknown_command("cmd_8", &[]).to_string();
+        assert!(
+            refused.contains("There is no command cmd_8 in this chat")
+                && refused.contains("This chat has no commands running or recently ended."),
+            "{refused}"
+        );
+    }
+
+    /// A pattern that is no valid regular expression is the text it spells.
+    #[test]
+    fn a_pattern_that_is_no_regular_expression_is_looked_for_as_written() {
+        let pattern = line_pattern("Listening on (http").unwrap();
+        assert!(pattern.is_match("  Listening on (http://localhost:3000)"));
+        assert!(
+            line_pattern("(?i)ready in \\d+ms")
+                .unwrap()
+                .is_match("Ready in 31ms")
+        );
     }
 
     #[tokio::test]

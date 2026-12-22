@@ -13,7 +13,7 @@ use serde_json::json;
 use std::{
     fs,
     io::{Read, Write},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 use utoipa::{IntoParams, OpenApi, ToSchema};
 
@@ -157,6 +157,48 @@ fn content(path: String, data: Vec<u8>) -> files::FileContent {
     }
 }
 
+/// A preview's refusal of a file outside the chat's folder. Its words name
+/// no path: they are what usage statistics may report (the model knows the
+/// path it gave).
+const OUTSIDE: &str = "Preview must be inside the workspace: the file is outside the workspace folder. Write the file inside that folder, and preview it with a path relative to it";
+/// A preview's refusal of a path in the chat's folder that a link leads out
+/// of it.
+const LEADS_OUT: &str = "Preview must be inside the workspace: the path leads outside the workspace folder through a link. Preview a file that is inside the folder itself";
+
+/// `path` with `.` and `..` read as written, without looking at the disk.
+fn lexical(path: &Path) -> PathBuf {
+    let mut read = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                read.pop();
+            }
+            other => read.push(other),
+        }
+    }
+    read
+}
+
+/// Where `path` (absolute) really is: its nearest folder that exists,
+/// resolved, with the names after it that do not exist yet.
+fn real_path(path: &Path) -> PathBuf {
+    let mut existing = path;
+    let mut rest = Vec::new();
+    loop {
+        if let Ok(real) = dunce::canonicalize(existing) {
+            return rest.iter().rev().fold(real, |real, name| real.join(name));
+        }
+        match (existing.parent(), existing.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name.to_owned());
+                existing = parent;
+            }
+            _ => return path.to_path_buf(),
+        }
+    }
+}
+
 pub struct PreviewTool(pub PathBuf);
 #[async_trait]
 impl Tool for PreviewTool {
@@ -183,19 +225,37 @@ impl Tool for PreviewTool {
         // chat with a folder of its own previews files in that folder, named
         // from the project folder as the file panel opens them.
         let root = dunce::canonicalize(&self.0).map_err(|e| CoreError::Tool(e.to_string()))?;
+        let given = context.workspace.clone();
         let folder =
             dunce::canonicalize(&context.workspace).map_err(|e| CoreError::Tool(e.to_string()))?;
         tokio::task::spawn_blocking(move || {
             // `~/site/index.html` is in the home folder, as for the other file tools.
             let requested = haarness_core::expand_home(arguments["filePath"].as_str().unwrap());
             let requested = Path::new(requested.as_ref());
-            let relative = if requested.is_absolute() { requested.strip_prefix(&folder).map_err(|_| bad("Preview must be inside the workspace"))? } else { requested };
-            let within = folder.strip_prefix(&root).map_err(|_| bad("Preview must be inside the workspace"))?;
+            // An absolute path, or one with `..`, is compared where it really
+            // is: `/tmp` is `/private/tmp` on macOS, a link may lead into the
+            // folder, and Windows names a folder in any case. A path that is
+            // in the folder as written but leads out through a link is
+            // refused as that.
+            let leaves = requested.is_absolute() || requested.components().any(|part| matches!(part, Component::ParentDir));
+            let relative: PathBuf = if leaves {
+                let named = folder.join(requested);
+                match real_path(&named).strip_prefix(&folder) {
+                    Ok(inside) => inside.to_path_buf(),
+                    Err(_) if [&folder, &given].iter().any(|folder| lexical(&named).starts_with(folder)) => return Err(bad(LEADS_OUT)),
+                    Err(_) => return Err(bad(OUTSIDE)),
+                }
+            } else {
+                let named: PathBuf = requested.components().filter(|part| !matches!(part, Component::CurDir)).collect();
+                if !real_path(&folder.join(&named)).starts_with(&folder) { return Err(bad(LEADS_OUT)); }
+                named
+            };
+            let within = folder.strip_prefix(&root).map_err(|_| bad(OUTSIDE))?;
             let path = within.join(relative).to_string_lossy().replace('\\', "/");
             // The model may have named a file that never existed.
             let missing = |error: Failure| if error.0 == StatusCode::NOT_FOUND { bad(format!("File not found: {path}")) } else { error };
             let target = files::resolve_for_read(&root, &path).map_err(missing)?;
-            if !target.starts_with(&folder) { return Err(bad("Preview must be inside the workspace")); }
+            if !target.starts_with(&folder) { return Err(bad(LEADS_OUT)); }
             let kind = kind(&path).ok_or_else(|| bad("Preview supports HTML, Markdown, SVG and images"))?;
             let data = files::bytes(&target).map_err(missing)?;
             if kind != "image" && !std::str::from_utf8(&data).is_ok_and(|text| !text.contains('\0')) { return Err(bad("Preview requires UTF-8 text")); }
@@ -405,6 +465,121 @@ mod tests {
                 .contains("Preview must be inside the workspace"),
             "{refused}"
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A file named by an absolute path that leads into the project through
+    /// a link (`/tmp` is `/private/tmp` on macOS) is previewed, and a path
+    /// with `./` in it is named as the file panel names it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_preview_path_through_a_link_or_with_dots_is_the_file_it_leads_to() {
+        let root =
+            std::env::temp_dir().join(format!("haarness-preview-link-{}", uuid::Uuid::now_v7()));
+        fs::create_dir_all(root.join("real/site")).unwrap();
+        fs::write(root.join("real/site/index.html"), "<h1>hello</h1>").unwrap();
+        std::os::unix::fs::symlink(root.join("real"), root.join("link")).unwrap();
+        let workspace = dunce::canonicalize(root.join("real")).unwrap();
+        let context = || ToolContext {
+            execution: haarness_core::ExecutionSettings::default(),
+            thread_id: haarness_protocol::ThreadId::new(),
+            turn_id: haarness_protocol::TurnId::new(),
+            workspace: workspace.clone(),
+            authorized_external_paths: Vec::new(),
+            cancel: tokio_util::sync::CancellationToken::new(),
+            invoker: None,
+        };
+        for named in [
+            root.join("link/site/index.html")
+                .to_string_lossy()
+                .into_owned(),
+            "./site/index.html".to_owned(),
+        ] {
+            let shown = PreviewTool(workspace.clone())
+                .execute(json!({"filePath": named}), context())
+                .await
+                .unwrap_or_else(|error| panic!("{named}: {error}"));
+            assert_eq!(
+                shown.metadata["preview"]["path"], "site/index.html",
+                "{named}"
+            );
+        }
+        let refused = PreviewTool(workspace.clone())
+            .execute(
+                json!({"filePath": std::env::temp_dir().join("elsewhere.html")}),
+                context(),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refused.contains("Preview must be inside the workspace")
+                && refused.contains("Write the file inside that folder"),
+            "{refused}"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A refusal says why in words without paths (which usage statistics
+    /// could carry), and says when a link leads out.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_preview_refusal_says_why_without_paths() {
+        let root = std::env::temp_dir().join(format!(
+            "haarness-preview-out Acme {}",
+            uuid::Uuid::now_v7()
+        ));
+        fs::create_dir_all(root.join("app")).unwrap();
+        fs::create_dir_all(root.join("outside")).unwrap();
+        fs::write(root.join("outside/page.html"), "<h1>away</h1>").unwrap();
+        std::os::unix::fs::symlink(root.join("outside"), root.join("app/out")).unwrap();
+        let workspace = dunce::canonicalize(root.join("app")).unwrap();
+        let context = || ToolContext {
+            execution: haarness_core::ExecutionSettings::default(),
+            thread_id: haarness_protocol::ThreadId::new(),
+            turn_id: haarness_protocol::TurnId::new(),
+            workspace: workspace.clone(),
+            authorized_external_paths: Vec::new(),
+            cancel: tokio_util::sync::CancellationToken::new(),
+            invoker: None,
+        };
+        let elsewhere = root
+            .join("outside/page.html")
+            .to_string_lossy()
+            .into_owned();
+        let through_link = workspace
+            .join("out/page.html")
+            .to_string_lossy()
+            .into_owned();
+        for (named, why) in [
+            (elsewhere, "the file is outside the workspace folder"),
+            (
+                "../outside/page.html".to_owned(),
+                "the file is outside the workspace folder",
+            ),
+            (
+                through_link,
+                "the path leads outside the workspace folder through a link",
+            ),
+            (
+                "out/page.html".to_owned(),
+                "the path leads outside the workspace folder through a link",
+            ),
+        ] {
+            let refused = PreviewTool(workspace.clone())
+                .execute(json!({"filePath": named}), context())
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                refused.contains(&format!("Preview must be inside the workspace: {why}")),
+                "{named}: {refused}"
+            );
+            assert!(
+                !refused.contains("Acme") && !refused.contains('/'),
+                "{named}: {refused}"
+            );
+        }
         fs::remove_dir_all(root).unwrap();
     }
 

@@ -1628,6 +1628,23 @@ impl ThreadRepository for SqliteStore {
         self.get_turn(id).await
     }
 
+    async fn set_unfinished_turn_status(
+        &self,
+        id: TurnId,
+        new_status: TurnStatus,
+        error_value: Option<String>,
+    ) -> CoreResult<Turn> {
+        // One statement, so a turn that ends meanwhile keeps its end.
+        self.connection
+            .lock()
+            .execute(
+                "UPDATE turns SET status=?2,error=?3,updated_at=?4 WHERE id=?1 AND status IN ('queued','running')",
+                params![id.to_string(), status(new_status), error_value, time(Utc::now())],
+            )
+            .map_err(storage)?;
+        self.get_turn(id).await
+    }
+
     async fn compact(
         &self,
         id: ThreadId,

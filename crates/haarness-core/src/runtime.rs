@@ -6499,7 +6499,7 @@ impl AgentRuntime {
             }
             if let Err(error) = self
                 .repository
-                .set_turn_status(active.id, TurnStatus::Interrupted, None)
+                .set_unfinished_turn_status(active.id, TurnStatus::Interrupted, None)
                 .await
                 && !matches!(error, CoreError::NotFound(_))
             {
@@ -9739,8 +9739,9 @@ impl AgentRuntime {
                 );
             }
         }
+        // A turn that ended before the stop came keeps how it ended.
         self.repository
-            .set_turn_status(turn_id, TurnStatus::Interrupted, None)
+            .set_unfinished_turn_status(turn_id, TurnStatus::Interrupted, None)
             .await
     }
 
@@ -9886,7 +9887,7 @@ impl AgentRuntime {
             }
             if let Ok(turn) = self
                 .repository
-                .set_turn_status(active_turn.id, TurnStatus::Interrupted, Some(message))
+                .set_unfinished_turn_status(active_turn.id, TurnStatus::Interrupted, Some(message))
                 .await
             {
                 let background = background_owed(
@@ -14659,14 +14660,37 @@ impl RunnerTask {
     /// the tool does not take runs without them (gpt-oss asks `read` for
     /// `line_start` and `line_end`), and the words returned, added to what
     /// the tool answers, say which fields were left out and which it takes.
+    ///
+    /// A call a model wrote inside the arguments, as if it called the tool
+    /// again there (`{"function": "read", "arguments": {...}}`), is that
+    /// call's arguments, read as any others; one that names another tool is
+    /// refused.
     fn coerce_tool_arguments(
         &self,
         name: &str,
         arguments: &mut serde_json::Value,
-    ) -> Option<String> {
+    ) -> CoreResult<Option<String>> {
         let tool = (name != LOAD_TOOL_NAME)
             .then(|| self.tools.get(name))
             .flatten();
+        if let Some(unwrapped) = tool
+            .as_ref()
+            .and_then(|tool| tool.unwrapped_call(arguments))
+        {
+            tracing::info!(thread = %self.thread.id, tool = name, "reading the call a model wrote inside its arguments");
+            *arguments = unwrapped?;
+        }
+        Ok(self.repaired_tool_arguments(name, tool, arguments))
+    }
+
+    /// The repairs [`Self::coerce_tool_arguments`] makes to arguments that
+    /// are the tool's own.
+    fn repaired_tool_arguments(
+        &self,
+        name: &str,
+        tool: Option<Arc<dyn crate::Tool>>,
+        arguments: &mut serde_json::Value,
+    ) -> Option<String> {
         let coerced = if name == LOAD_TOOL_NAME {
             crate::tool_validation::coerced_arguments(&crate::load_tool_definition(), arguments)
         } else {
@@ -15283,7 +15307,7 @@ impl RunnerTask {
             return Err(CoreError::Cancelled);
         }
         self.check_tool_name(agent, name, require_advertised)?;
-        let unused_fields = self.coerce_tool_arguments(name, &mut arguments);
+        let unused_fields = self.coerce_tool_arguments(name, &mut arguments)?;
         self.validate_tool_arguments(name, &arguments)?;
         if name == LOAD_TOOL_NAME {
             return self.execute_load_tool(&arguments);
@@ -21561,18 +21585,30 @@ pub fn webfetch_address(written: &str) -> String {
     format!("{scheme}://{rest}")
 }
 
-/// Whether `host` names this computer or an address of a private network:
-/// `localhost` and the `.localhost` and `.local` names, and loopback,
-/// private, link-local and unspecified IP addresses, an IPv6 address that
-/// carries an IPv4 one judged as that address.
-fn on_this_computer_or_network(host: &str) -> bool {
+/// Whether `host` names this computer or an address of a private network,
+/// which an address typed without a scheme reaches over plain HTTP (as
+/// webfetch and the browser read one): `localhost` and the `.localhost` and
+/// `.local` names, Docker's `host.docker.internal`, and loopback, private,
+/// link-local and `0.x` IP addresses, an IPv6 address (with or
+/// without its brackets) that carries an IPv4 one judged as that address.
+/// A trailing dot and letter case change nothing; an IPv4 address written
+/// with leading zeros is no address here.
+#[must_use]
+pub fn on_this_computer_or_network(host: &str) -> bool {
     let host = host.trim_end_matches('.').to_ascii_lowercase();
+    let host = host
+        .strip_prefix('[')
+        .and_then(|inside| inside.strip_suffix(']'))
+        .unwrap_or(&host);
     let last = host.rsplit('.').next().unwrap_or_default();
-    if host == "localhost" || (host.contains('.') && matches!(last, "localhost" | "local")) {
+    if host == "localhost"
+        || host == "host.docker.internal"
+        || (host.contains('.') && matches!(last, "localhost" | "local"))
+    {
         return true;
     }
     let local_ipv4 = |ip: std::net::Ipv4Addr| {
-        ip.is_loopback() || ip.is_private() || ip.is_link_local() || ip.is_unspecified()
+        ip.is_loopback() || ip.is_private() || ip.is_link_local() || ip.octets()[0] == 0
     };
     match host.parse::<std::net::IpAddr>() {
         Ok(std::net::IpAddr::V4(ip)) => local_ipv4(ip),
@@ -30024,6 +30060,17 @@ mod tests {
             ("[64:ff9b::a00:2]/x", "http://[64:ff9b::a00:2]/x"),
             ("8.8.8.8/dns", "https://8.8.8.8/dns"),
             ("[::ffff:8.8.8.8]/dns", "https://[::ffff:8.8.8.8]/dns"),
+            // The browser reads a typed address by the same rule: Docker's
+            // host, a trailing dot, `0.x` addresses; leading zeros, which
+            // browsers read as octal, are no local address.
+            (
+                "host.docker.internal:3000/x",
+                "http://host.docker.internal:3000/x",
+            ),
+            ("localhost.:3000/x", "http://localhost.:3000/x"),
+            ("0.0.0.0:8000/", "http://0.0.0.0:8000/"),
+            ("0.1.2.3/x", "http://0.1.2.3/x"),
+            ("010.0.0.1/x", "https://010.0.0.1/x"),
             // Written with a scheme, or not an address at all: as written.
             ("https://example.com/a", "https://example.com/a"),
             ("ftp://example.com/a", "ftp://example.com/a"),

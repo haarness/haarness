@@ -40,12 +40,64 @@ export function destinationOrigin(input: string) {
   return target && !target.credentials ? target.origin : undefined;
 }
 
+/**
+ * Whether a typed address without a scheme on `host` (lowercase, an IPv6
+ * address in its brackets) is reached over plain HTTP, as servers on this
+ * computer or the local network serve: localhost and its subdomains, mDNS
+ * `.local` names, Docker's host, loopback, private, link-local and 0.x
+ * addresses, and an IPv6 address that carries an IPv4 one judged as that
+ * address. A trailing dot changes nothing; an IPv4 address written with
+ * leading zeros (which browsers read as octal) is not one here. The server
+ * and webfetch read typed addresses the same way
+ * (`on_this_computer_or_network` in crates/haarness-core/src/runtime.rs).
+ */
+function plainHttpHost(host: string) {
+  host = host.replace(/\.+$/, "");
+  if (host.startsWith("[") && host.endsWith("]")) return localIPv6(host.slice(1, -1));
+  if (host === "localhost" || host === "host.docker.internal") return true;
+  if (/\.(localhost|local)$/.test(host)) return true;
+  const ip = /^(0|[1-9]\d{0,2})\.(0|[1-9]\d{0,2})\.(0|[1-9]\d{0,2})\.(0|[1-9]\d{0,2})$/.exec(host);
+  if (!ip) return false;
+  const octets = ip.slice(1).map(Number);
+  return octets.every((octet) => octet <= 255) && localIPv4(octets[0], octets[1]);
+}
+
+/** Whether an IPv4 address starting `a.b` is loopback, private, link-local or 0.x. */
+function localIPv4(a: number, b: number) {
+  return (
+    a === 127 || a === 10 || a === 0 ||
+    (a === 192 && b === 168) || (a === 172 && b >= 16 && b <= 31) || (a === 169 && b === 254)
+  );
+}
+
+/**
+ * Whether an IPv6 address (without brackets) is loopback, unspecified,
+ * unique-local or link-local, or carries a local IPv4 address: mapped
+ * (::ffff:a.b.c.d), compatible (::a.b.c.d) or NAT64 (64:ff9b::a.b.c.d).
+ */
+function localIPv6(address: string) {
+  if (!URL.canParse(`http://[${address}]/`)) return false;
+  // The URL parser writes the address as hex groups around at most one "::".
+  const written = new URL(`http://[${address}]/`).hostname.slice(1, -1);
+  const [head, tail] = written.includes("::") ? written.split("::") : [written, undefined];
+  const groups = (part: string | undefined) => (part ? part.split(":").map((group) => parseInt(group, 16)) : []);
+  const before = groups(head);
+  const after = groups(tail);
+  const segments = [...before, ...Array(8 - before.length - after.length).fill(0), ...after];
+  const [first] = segments;
+  if (segments.slice(0, 7).every((segment) => segment === 0) && segments[7] <= 1) return true;
+  if ((first & 0xfe00) === 0xfc00 || (first & 0xffc0) === 0xfe80) return true;
+  const prefix = segments.slice(0, 6).join(":");
+  const carries =
+    prefix === "0:0:0:0:0:65535" || prefix === "100:65435:0:0:0:0" || (prefix === "0:0:0:0:0:0" && segments[6] !== 0);
+  return carries && localIPv4(segments[6] >> 8, segments[6] & 0xff);
+}
+
 export function normalizeURL(input: string) {
   const value = input.trim() || "about:blank";
-  const local =
-    /^(?:localhost|127(?:\.\d{1,3}){3}|\[::1\])(?::\d+)?(?:[/?#]|$)/i.test(
-      value,
-    );
+  const authority = value.split(/[/?#]/, 1)[0];
+  const host = (authority.startsWith("[") ? authority.replace(/\].*$/, "]") : authority.split(":", 1)[0]).toLowerCase();
+  const local = plainHttpHost(host);
   const url =
     value === "about:blank" || /^[a-z][a-z\d+.-]*:\/\//i.test(value)
       ? value

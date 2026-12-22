@@ -400,7 +400,7 @@ pub(crate) fn validate_listing(
             }
             ValidationErrorKind::AdditionalProperties { unexpected }
             | ValidationErrorKind::UnevaluatedProperties { unexpected } => {
-                format!("unexpected fields: {}", unexpected.join(", "))
+                unexpected_fields(unexpected)
             }
             ValidationErrorKind::MinLength { limit } => {
                 format!("expected at least {limit} characters")
@@ -440,6 +440,42 @@ pub(crate) fn validate_listing(
         tool.name,
         issues.join("\n")
     )))
+}
+
+/// Fields a call has that its tool does not take, named; a name that is no
+/// field name (words, lines or other text a model wrote into the call's JSON
+/// by mistake) is said to be so rather than repeated.
+fn unexpected_fields(unexpected: &[String]) -> String {
+    let field_name = |name: &&String| {
+        !name.is_empty()
+            && name.len() <= 64
+            && name
+                .chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '$' | '@'))
+    };
+    let (named, text): (Vec<&String>, Vec<&String>) = unexpected.iter().partition(field_name);
+    let mut parts = Vec::new();
+    if !named.is_empty() {
+        parts.push(format!(
+            "unexpected fields: {}",
+            named
+                .iter()
+                .map(|name| name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    if !text.is_empty() {
+        parts.push(format!(
+            "{} with a name that is text, not a field name: words written into the call's JSON by mistake, or a value that was not closed. Send the call again as one JSON object holding only the tool's fields, with nothing else in it",
+            if text.len() == 1 {
+                "a field".to_owned()
+            } else {
+                format!("{} fields", text.len())
+            }
+        ));
+    }
+    parts.join("; ")
 }
 
 /// The fields a tool takes, as a refused call's words end with them so the
@@ -664,6 +700,101 @@ const FIELD_ALIASES: [(&str, &str); 14] = [
     ("is_background", "run_in_background"),
 ];
 
+/// Keys of a call a model wrote inside a tool's arguments, as if it called
+/// the tool again in them: `{"function": "read", "arguments": {...}}`, the
+/// wire shape `{"name": "read", "arguments": "{...}"}`, or
+/// `{"tool": "read", "parameters": {...}}`.
+const CALL_NAME_KEYS: [&str; 4] = ["function", "name", "tool", "tool_name"];
+const CALL_BODY_KEYS: [&str; 4] = ["arguments", "parameters", "args", "input"];
+const CALL_OTHER_KEYS: [&str; 3] = ["type", "id", "call_id"];
+
+/// What a call's arguments hold when a model wrapped its call in a call of
+/// its own: `Some(Ok(inner))` for the arguments inside (a JSON object, or
+/// the text of one) when the wrapper names this tool or none, `Some(Err)`
+/// when it names another tool, `None` for any other arguments: valid ones,
+/// ones with a field that is not a wrapper's, and a tool that takes a
+/// wrapper's fields itself (a `name` and `arguments` of its own).
+pub(crate) fn unwrapped_call(
+    tool: &ToolDefinition,
+    arguments: &Value,
+) -> Option<CoreResult<Value>> {
+    let object = arguments.as_object()?;
+    let properties = tool.input_schema.get("properties")?.as_object()?;
+    let wrapper = |key: &str| {
+        CALL_NAME_KEYS.contains(&key)
+            || CALL_BODY_KEYS.contains(&key)
+            || CALL_OTHER_KEYS.contains(&key)
+    };
+    if object.is_empty()
+        || object
+            .keys()
+            .any(|key| !wrapper(key) || properties.contains_key(key))
+        || jsonschema::validator_for(&tool.input_schema)
+            .ok()?
+            .is_valid(arguments)
+    {
+        return None;
+    }
+    // `{"function": {"name": "read", "arguments": "{...}"}}`: the wire
+    // shape of a whole call.
+    if object.len() == 1
+        && let Some(inner @ Value::Object(_)) = object.get("function")
+    {
+        return unwrapped_call(tool, inner);
+    }
+    let mut bodies = CALL_BODY_KEYS.iter().filter_map(|key| object.get(*key));
+    let body = bodies.next()?;
+    if bodies.next().is_some() {
+        return None;
+    }
+    let body = match body {
+        Value::Object(_) => body.clone(),
+        Value::String(text) => serde_json::from_str::<Value>(text)
+            .ok()
+            .filter(Value::is_object)?,
+        _ => return None,
+    };
+    let named = CALL_NAME_KEYS
+        .iter()
+        .filter_map(|key| object.get(*key))
+        .find_map(|value| match value {
+            Value::String(name) => Some(name.as_str()),
+            Value::Object(inner) => inner.get("name").and_then(Value::as_str),
+            _ => None,
+        });
+    if let Some(named) = named {
+        let named = named
+            .get(..10)
+            .filter(|prefix| prefix.eq_ignore_ascii_case("functions."))
+            .map_or(named, |_| &named[10..]);
+        if !named.eq_ignore_ascii_case(&tool.name) {
+            return Some(Err(CoreError::Invalid(format!(
+                "The {} tool was called with a call to {named} written inside its arguments, so nothing ran. Call {named} itself, with its own fields at the top level of its arguments.",
+                tool.name
+            ))));
+        }
+    }
+    Some(Ok(body))
+}
+
+/// Field names other coding agents give the id of a shell command running in
+/// the background, for the tools here that follow one: `bash_id` and
+/// `shell_id` (Claude Code's and Codex's shells), `task_id` (Claude Code's
+/// task output) and `command_id`.
+const COMMAND_ID_ALIASES: [&str; 4] = ["bash_id", "shell_id", "task_id", "command_id"];
+
+/// The aliases [`with_field_aliases`] reads for `tool`: [`FIELD_ALIASES`],
+/// and [`COMMAND_ID_ALIASES`] for `bash_output` and `bash_stop`.
+fn field_aliases(tool: &str) -> impl Iterator<Item = (&'static str, &'static str)> {
+    let command = matches!(tool, "bash_output" | "bash_stop");
+    FIELD_ALIASES.into_iter().chain(
+        COMMAND_ID_ALIASES
+            .into_iter()
+            .filter(move |_| command)
+            .map(|alias| (alias, "id")),
+    )
+}
+
 /// Words other agents' tools ask a call to give about itself, which change
 /// nothing it does: a `description` of the command (Claude Code's and
 /// OpenCode's shells), an `explanation` (Cursor's) or a `justification`
@@ -692,7 +823,7 @@ pub fn with_field_aliases(tool: &ToolDefinition, arguments: &Value) -> Option<Va
     let properties = tool.input_schema.get("properties")?.as_object()?;
     let mut renamed = arguments.as_object()?.clone();
     let mut changed = false;
-    for (alias, name) in FIELD_ALIASES {
+    for (alias, name) in field_aliases(&tool.name) {
         if properties.contains_key(alias)
             || !properties.contains_key(name)
             || renamed.contains_key(name)
@@ -1114,6 +1245,86 @@ mod tests {
         assert_eq!(
             with_field_aliases(&described, &json!({"name": "x", "description": "y"})),
             None
+        );
+    }
+
+    /// A call a model wrote inside a tool's arguments is read as the call
+    /// it is, its arguments an object or the text of one; one that names
+    /// another tool is refused, and a tool that takes such fields itself, or
+    /// arguments with other fields, are left as they are.
+    #[test]
+    fn a_call_written_inside_the_arguments_is_that_calls_arguments() {
+        let mut read = definition(json!({
+            "type": "object",
+            "properties": {"filePath": {"type": "string"}, "offset": {"type": "integer"}},
+            "required": ["filePath"],
+            "additionalProperties": false,
+        }));
+        read.name = "read".into();
+        let inner = json!({"filePath": "src/main.rs"});
+        for wrapped in [
+            json!({"function": "read", "arguments": {"filePath": "src/main.rs"}}),
+            json!({"name": "functions.read", "arguments": "{\"filePath\":\"src/main.rs\"}"}),
+            json!({"tool": "read", "parameters": {"filePath": "src/main.rs"}}),
+            json!({"function": {"name": "read", "arguments": "{\"filePath\":\"src/main.rs\"}"}}),
+            json!({"type": "function", "function": {"name": "read"}, "arguments": {"filePath": "src/main.rs"}}),
+            json!({"arguments": {"filePath": "src/main.rs"}}),
+        ] {
+            assert_eq!(
+                unwrapped_call(&read, &wrapped).unwrap().unwrap(),
+                inner,
+                "{wrapped}"
+            );
+        }
+        let other = unwrapped_call(
+            &read,
+            &json!({"function": "bash", "arguments": {"command": "ls"}}),
+        )
+        .unwrap()
+        .unwrap_err()
+        .to_string();
+        assert!(
+            other.contains("a call to bash written inside its arguments")
+                && other.contains("Call bash itself"),
+            "{other}"
+        );
+        for kept in [
+            inner.clone(),
+            json!({"filePath": "a", "arguments": {"filePath": "b"}}),
+            json!({"function": "read", "arguments": "not json"}),
+            json!({"arguments": {"filePath": "a"}, "parameters": {"filePath": "b"}}),
+        ] {
+            assert!(unwrapped_call(&read, &kept).is_none(), "{kept}");
+        }
+        // A tool whose own fields are a call's (a `name` and `arguments`).
+        let call_mcp = definition(json!({
+            "type": "object",
+            "properties": {"name": {"type": "string"}, "arguments": {"type": "object"}},
+            "required": ["name"],
+        }));
+        assert!(unwrapped_call(&call_mcp, &json!({"name": "x", "arguments": {}})).is_none());
+    }
+
+    /// A field whose name is text a model leaked into the call's JSON is
+    /// said to be so, not repeated.
+    #[test]
+    fn a_field_named_with_leaked_text_is_said_to_be_text() {
+        let tool = definition(json!({
+            "type": "object",
+            "properties": {"path": {"type": "string"}},
+            "additionalProperties": false,
+        }));
+        let error = validate_arguments(
+            &tool,
+            &json!({"path": "a", "removed": 1, "<parameter name=\"old\">fn main() {\n": "x"}),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("unexpected fields: removed"), "{error}");
+        assert!(
+            error.contains("a field with a name that is text, not a field name")
+                && !error.contains("fn main"),
+            "{error}"
         );
     }
 

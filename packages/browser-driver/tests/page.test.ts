@@ -390,3 +390,40 @@ test("a disposed page refuses commands and stops listening", async () => {
     /Browser tab was closed/,
   );
 });
+
+test("a wait for text looks again when a navigation replaces the document it was reading", async () => {
+  const { page: tab, cdp } = page();
+  await tab.ready;
+  let reads = 0;
+  cdp.handlers["Runtime.evaluate"] = () => {
+    reads += 1;
+    if (reads === 1) throw new Error("Execution context was destroyed.");
+    return { result: { value: true } };
+  };
+  await tab.execute({ action: { type: "wait", tabID, condition: "text", text: "Thanks", timeoutMs: 2_000 }, files: [] }, signal());
+  assert.equal(reads, 2);
+  // Any other failure still ends the wait.
+  cdp.handlers["Runtime.evaluate"] = () => {
+    throw new Error("Object reference chain is too long");
+  };
+  await assert.rejects(
+    tab.execute({ action: { type: "wait", tabID, condition: "text", text: "Thanks", timeoutMs: 2_000 }, files: [] }, signal()),
+    /browser.wait failed/,
+  );
+});
+
+test("a wait on a tab that closes fails at once", async () => {
+  const { page: tab, cdp } = page();
+  await tab.ready;
+  // DevTools words a closed tab as it does a navigation.
+  cdp.handlers["Runtime.evaluate"] = () => {
+    tab.dispose();
+    throw new Error("Inspected target navigated or closed");
+  };
+  const started = Date.now();
+  await assert.rejects(
+    tab.execute({ action: { type: "wait", tabID, condition: "text", text: "Thanks", timeoutMs: 5_000 }, files: [] }, signal()),
+    /^Error: Browser tab was closed\./,
+  );
+  assert.ok(Date.now() - started < 2_000, `${Date.now() - started} ms`);
+});

@@ -552,12 +552,15 @@ fn destination_origin(method: &str, args: &Value) -> Option<String> {
         host.split(':').next().unwrap_or_default()
     }
     .to_ascii_lowercase();
-    let local = host == "localhost"
-        || host == "[::1"
-        || (host.starts_with("127.") && host.split('.').count() == 4);
     web_origin(&format!(
         "{}://{value}",
-        if local { "http" } else { "https" }
+        // Desktop's `normalizeURL` reads a typed address the same way.
+        // `[::1` is the IPv6 address without its closing bracket.
+        if haarness_core::on_this_computer_or_network(host.trim_start_matches('[')) {
+            "http"
+        } else {
+            "https"
+        }
     ))
 }
 
@@ -1848,6 +1851,20 @@ async fn host_tunnel(host: Arc<Host>, action: &str, input: Value) -> CoreResult<
     }
 }
 
+/// Whether `name` is one of the browser's tools.
+#[must_use]
+pub fn is_tool_name(name: &str) -> bool {
+    static NAMES: std::sync::LazyLock<Vec<String>> = std::sync::LazyLock::new(|| {
+        let catalog: Vec<Value> = serde_json::from_str(include_str!("browser-tools.json"))
+            .expect("compiled browser catalog");
+        catalog
+            .iter()
+            .filter_map(|entry| entry["name"].as_str().map(str::to_owned))
+            .collect()
+    });
+    name.starts_with("browser_") && NAMES.iter().any(|known| known == name)
+}
+
 pub fn tools(broker: Arc<BrowserBroker>) -> Vec<Arc<dyn Tool>> {
     let catalog: Vec<Value> =
         serde_json::from_str(include_str!("browser-tools.json")).expect("compiled browser catalog");
@@ -2166,6 +2183,43 @@ impl Tool for BrowserTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A typed address without a scheme on this computer or the local
+    /// network is plain HTTP, as Desktop opens it; any other is HTTPS.
+    #[test]
+    fn local_addresses_without_a_scheme_are_plain_http() {
+        let origin = |url: &str| destination_origin("navigate", &json!({"url": url}));
+        for (typed, expected) in [
+            ("localhost:3000", "http://localhost:3000"),
+            ("0.0.0.0:8000/a", "http://0.0.0.0:8000"),
+            ("192.168.1.20:5173", "http://192.168.1.20:5173"),
+            ("10.0.0.2", "http://10.0.0.2"),
+            ("172.20.0.3:80", "http://172.20.0.3"),
+            ("app.localhost:3000", "http://app.localhost:3000"),
+            ("printer.local", "http://printer.local"),
+            ("[::1]:8080", "http://[::1]:8080"),
+            (
+                "host.docker.internal:3000",
+                "http://host.docker.internal:3000",
+            ),
+            ("172.32.0.1", "https://172.32.0.1"),
+            ("example.test/a", "https://example.test"),
+            ("localhost.example.com", "https://localhost.example.com"),
+            // The rule webfetch reads a typed address by: a trailing dot,
+            // private IPv6 addresses, an IPv4 one carried in IPv6.
+            ("localhost.:3000", "http://localhost:3000"),
+            ("[fd12::5]:8080", "http://[fd12::5]:8080"),
+            ("[fe80::1]", "http://[fe80::1]"),
+            ("[::ffff:192.168.1.2]:80", "http://[::ffff:c0a8:102]"),
+            ("[2001:db8::1]", "https://[2001:db8::1]"),
+            // Leading zeros are no address here (browsers read them as
+            // octal): not plain HTTP.
+            ("010.0.0.1", "https://8.0.0.1"),
+        ] {
+            assert_eq!(origin(typed).as_deref(), Some(expected), "{typed}");
+        }
+    }
+
     /// A valid 1×1 PNG (for the Unix-only capture test).
     #[cfg(unix)]
     const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";

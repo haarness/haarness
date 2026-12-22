@@ -379,6 +379,22 @@ pub trait ThreadRepository: Send + Sync {
         status: TurnStatus,
         error: Option<String>,
     ) -> CoreResult<Turn>;
+    /// [`Self::set_turn_status`] for a turn that has not ended (queued or
+    /// running); one that has keeps the status it ended with, which is
+    /// returned. A stop that comes as a turn completes does not make it
+    /// interrupted.
+    async fn set_unfinished_turn_status(
+        &self,
+        id: TurnId,
+        status: TurnStatus,
+        error: Option<String>,
+    ) -> CoreResult<Turn> {
+        let turn = self.get_turn(id).await?;
+        if !matches!(turn.status, TurnStatus::Queued | TurnStatus::Running) {
+            return Ok(turn);
+        }
+        self.set_turn_status(id, status, error).await
+    }
     /// Append a compaction boundary only when the current visible tail still
     /// equals `expected_tail`. `None` means the caller observed an empty
     /// transcript. The comparison and append must be one storage transaction.
@@ -957,6 +973,15 @@ pub trait Tool: Send + Sync {
         let mut definition = self.definition();
         definition.input_schema = self.validation_schema();
         crate::tool_validation::coerced_arguments(&definition, arguments)
+    }
+    /// The arguments inside a call a model wrote into this tool's arguments
+    /// (`{"function": "read", "arguments": {...}}`), or why they cannot be
+    /// read so (see `tool_validation::unwrapped_call`); `None` for any other
+    /// arguments.
+    fn unwrapped_call(&self, arguments: &Value) -> Option<CoreResult<Value>> {
+        let mut definition = self.definition();
+        definition.input_schema = self.validation_schema();
+        crate::tool_validation::unwrapped_call(&definition, arguments)
     }
     /// A model's arguments with fields named the way other coding agents
     /// name them given this tool's names, and a call's `description` the
