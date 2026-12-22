@@ -38,6 +38,8 @@ const LOAD_TIMEOUT_MS = 30_000;
 const ISOLATION_WAIT_MS = 2_000;
 /** How long attaching again waits to learn whether the tab's document is still the one the page knows. */
 const RESUME_CHECK_MS = 1_000;
+/** How long a command's end waits for the request of a load that just began (it takes a few milliseconds). */
+const HAND_OVER_MS = 1_000;
 
 export type ChromeTabSession = TabSession & ParkableSession;
 
@@ -158,6 +160,21 @@ export function createSession(transport: ChromeTransport, deps: SessionDeps): Ch
         transport.send("Fetch.enable", { patterns }, session).then(() => {
           sessions.add(session);
         });
+      /** Frames whose load began and whose request Chrome has not handed over yet. */
+      const starting = new Set<string>();
+      let settled: (() => void) | undefined;
+      const settle = (frameId: string) => {
+        if (starting.delete(frameId) && !starting.size) settled?.();
+      };
+      const offStarting = [
+        transport.on("Page.frameStartedNavigating", (event) => {
+          // Only a load from the web has a request to hand over.
+          if (/^https?:/i.test(event.url) && !/sameDocument/i.test(event.navigationType)) starting.add(event.frameId);
+        }),
+        transport.on("Page.frameNavigated", (event) => settle(event.frame.id)),
+        transport.on("Page.frameStoppedLoading", (event) => settle(event.frameId)),
+        transport.on("Page.frameDetached", (event) => settle(event.frameId)),
+      ];
       const offPaused = transport.on("Fetch.requestPaused", (event, session) => {
         const request = {
           url: event.request.url + (event.request.urlFragment ?? ""),
@@ -171,6 +188,7 @@ export function createSession(transport: ChromeTransport, deps: SessionDeps): Ch
           if (request.mainFrame && request.resourceType === "Document") blocked ??= decision;
           void transport.send("Fetch.failRequest", { requestId: event.requestId, errorReason: "BlockedByClient" }, session).catch(() => {});
         } else void transport.send("Fetch.continueRequest", { requestId: event.requestId }, session).catch(() => {});
+        if (event.resourceType === "Document") settle(event.frameId);
       });
       const offChild = transport.on("Target.attachedToTarget", (event) => {
         if (event.targetInfo.type === "iframe") void enable(event.sessionId).catch(() => {});
@@ -186,6 +204,10 @@ export function createSession(transport: ChromeTransport, deps: SessionDeps): Ch
       } catch (error) {
         failure = error;
       } finally {
+        // Chrome loses a request that is on its way here when Fetch goes off:
+        // the load then never ends, and the tab answers nothing more.
+        if (starting.size) await within(new Promise<void>((resolve) => (settled = resolve)), HAND_OVER_MS);
+        for (const off of offStarting) off();
         offPaused();
         offChild();
         await Promise.all([...sessions].map((session) => transport.send("Fetch.disable", {}, session).catch(() => {})));
