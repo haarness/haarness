@@ -647,6 +647,9 @@ test("Stop all stops the browser and interrupts every working chat", async () =>
   const stop = await h.until((message) => message.type === "stop");
   assert.deepEqual(stop, { type: "stop", server: "server-1", thread: THREAD });
   assert.equal(h.host.snapshot().stopped, true);
+  // The chat is told before its commands fail: its model gets no turn to answer that.
+  const stopped = await h.until((message) => message.type === "status" && message.stopped === true);
+  assert.ok(h.sent.indexOf(stop) < h.sent.indexOf(stopped), "the chat stops first");
 });
 
 test("approvals from the popup reach the bridge, and only explicit Chrome ones are shown", async () => {

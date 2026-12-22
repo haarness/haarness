@@ -908,8 +908,10 @@ export function createHost(options: HostOptions) {
   }
 
   async function stopAll() {
-    await setStopped(true);
-    await Promise.all(chats().filter((chat) => chat.working).map((chat) => stopChat(chat.entry)));
+    // The chats first: a command that fails here would have the model answer
+    // it before its turn is stopped.
+    const stopping = chats().filter((chat) => chat.working).map((chat) => stopChat(chat.entry));
+    await Promise.all([setStopped(true), ...stopping]);
   }
 
   async function stopChat(entry: ThreadRecord): Promise<UiResponse> {

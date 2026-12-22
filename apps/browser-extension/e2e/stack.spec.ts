@@ -501,6 +501,8 @@ test("Stop Haarness in this browser stops every working chat and refuses calls u
   await stack.host((host) => host.events.stopAll());
   await expect.poll(async () => (await stack.api.getTurn(turn.id)).status, { timeout: 20_000 }).toBe("interrupted");
   await expect.poll(async () => (await stack.api.listBrowserHosts()).hosts[0]?.stopped).toBe(true);
+  // A turn is saved as interrupted a moment before its chat is free for a call.
+  await expect.poll(async () => (await stack.api.activeTurns()).length).toBe(0);
   expect(failed(await stack.tool(thread, "browser_snapshot", { tabID: tab.id }))).toContain(CHROME_STOPPED);
   expect(failed(await stack.tool(thread, "browser_tabs_open", { url: stack.site.url("shop", "/form"), browser: "chrome" }))).toContain(CHROME_STOPPED);
   expect(await stack.host((host) => host.request({ type: "resume" }))).toEqual({ ok: true });
