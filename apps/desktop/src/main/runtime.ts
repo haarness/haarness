@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import { Haarness, type ServerAuth } from "@haarness/sdk";
 import type { Connection, DesktopEvent } from "../shared";
 import { localArgs } from "./validation";
+import { giveInput } from "./child-input";
 import { isChatHome } from "./chat-home";
 import { toolEnvironment } from "./tool-path";
 export interface ProjectConnection {
@@ -192,7 +193,7 @@ export async function invoke(
       drain = setTimeout(() => finish(code), 1000);
     });
     child.once("close", (code) => finish(code));
-    child.stdin.end(input === undefined ? "" : JSON.stringify(input));
+    giveInput(child.stdin, input === undefined ? "" : JSON.stringify(input));
   });
 }
 const localConnections = new Map<string, Promise<Connection>>();
