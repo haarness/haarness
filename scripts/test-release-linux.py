@@ -132,6 +132,10 @@ def check_desktop(binary, version):
     assert field('Package') == 'haarness-desktop', field('Package')
     assert field('Version') and field('Homepage') == 'https://haarness.ai', (field('Version'), field('Homepage'))
     assert re.fullmatch(r'.+ <[^@\s]+@[^@\s]+>', field('Maintainer')), field('Maintainer')
+    # The two libraries Electron links that nothing else in the list brings: without them Desktop does not start on a
+    # system that has no sound or GPU packages yet (a server, a minimal install).
+    depends = field('Depends')
+    assert 'libgbm1' in depends and 'libasound2' in depends, depends
     with tempfile.TemporaryDirectory(prefix='haarness-linux-release-') as scratch:
         scratch = Path(scratch)
         subprocess.run(['dpkg-deb', '-x', str(deb), str(scratch / 'deb')], check=True)
