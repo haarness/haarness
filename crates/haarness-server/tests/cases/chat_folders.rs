@@ -1808,12 +1808,15 @@ async fn search_finds_a_chat_s_files_past_a_big_dependency_folder_and_honours_ig
         "{:?}",
         started.elapsed()
     );
-    // Named, the dependency folder is searched.
-    assert!(
-        search("node_modules/pkg007/f19")
-            .await
-            .contains(&"node_modules/pkg007/f19.js".to_owned())
-    );
+    // Named, the dependency folder is searched, and what is named in it
+    // before the rest: the walk ends before it has seen every package.
+    for package in ["pkg007", "pkg150", "pkg299"] {
+        let found = search(&format!("node_modules/{package}/f19")).await;
+        assert!(
+            found.contains(&format!("node_modules/{package}/f19.js")),
+            "{package}: {found:?}"
+        );
+    }
     assert!(search("bundle.js").await.is_empty());
     assert_eq!(search("dist/bundle").await, ["dist/bundle.js"]);
     assert_eq!(search("index.js").await, ["cloned/dist/index.js"]);
