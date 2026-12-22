@@ -1428,6 +1428,13 @@ async function contextMenus(app: ElectronApplication) {
 
 test("a right-click offers what fits where it lands, nothing on the sidebar, and the app's menus still answer after it", async ({}, info) => {
   const { app, page, errors, close } = await launch(info);
+  // A field offers Paste only while the clipboard holds something, and a CI
+  // runner's starts empty.
+  const clipboardBefore = await app.evaluate(({ clipboard }) => {
+    const text = clipboard.readText();
+    clipboard.writeText("words to paste");
+    return text;
+  });
   try {
     const input = page.getByRole("textbox", { name: "Message", exact: true });
     await input.fill("[Haarness docs](https://haarness.ai/docs) then words to select");
@@ -1572,6 +1579,7 @@ test("a right-click offers what fits where it lands, nothing on the sidebar, and
     expect(await contextMenus(app)).toEqual([]);
     expect(errors).toEqual([]);
   } finally {
+    await app.evaluate(({ clipboard }, text) => clipboard.writeText(text), clipboardBefore);
     await close();
   }
 });
