@@ -369,15 +369,20 @@ test("a file chooser a page opens during or just after the agent's click never a
   // opens as usual, so the page hears no cancel.
   const box = (await tool("evaluate", {
     tabID,
-    script: "(() => { document.getElementById('picked').textContent = 'none'; const r = [...document.querySelectorAll('button')].find((b) => b.textContent === 'Choose file').getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; })()",
+    script: "(() => { const picked = document.getElementById('picked'); picked.textContent = 'none'; document.getElementById('file').addEventListener('click', () => (picked.title = 'asked')); const r = [...document.querySelectorAll('button')].find((b) => b.textContent === 'Choose file').getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; })()",
   })).value as { x: number; y: number };
   await page.waitForTimeout(500);
-  await app.evaluate(({ webContents }, { x, y }) => {
+  // The button stays down as long as in a person's quick click: the page hears
+  // of the hold's end apart from the mouse, and a press and release sent in the
+  // same instant can overtake it.
+  await app.evaluate(async ({ webContents }, { x, y }) => {
     const contents = webContents.getAllWebContents().find((contents) => contents.getURL().endsWith("/focus?files"))!;
     contents.sendInputEvent({ type: "mouseDown", x, y, button: "left", clickCount: 1 });
+    await new Promise((resolve) => setTimeout(resolve, 60));
     contents.sendInputEvent({ type: "mouseUp", x, y, button: "left", clickCount: 1 });
   }, box);
   await page.waitForTimeout(1500);
+  expect((await tool("evaluate", { tabID, script: "document.getElementById('picked').title" })).value).toBe("asked");
   expect(await picked()).toBe("none");
   expect(errors).toEqual([]);
 });
