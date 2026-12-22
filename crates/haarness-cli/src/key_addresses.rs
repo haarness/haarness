@@ -672,6 +672,7 @@ mod tests {
     /// How long a process opening `workspace` is held by the look for where
     /// earlier keys were used, without what it does next: a debug build on
     /// Linux takes seconds to set up every provider.
+    #[cfg(unix)]
     fn held(paths: &Paths, workspace: &Path) -> Duration {
         let config = crate::load_config(paths, workspace, true).unwrap();
         let started = std::time::Instant::now();
