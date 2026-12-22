@@ -602,7 +602,7 @@
             "type": "boolean"
           },
           "instructions": {
-            "description": "The client's own instructions for this turn, added to the end of the\nsystem prompt after the project's and the person's: an editor's ACP\nsession sends what it was opened with (`_meta.systemPrompt`) with\neach prompt. They reach the chat's own requests, not its subagents',\nand a client sends the same text each turn to keep the prompt cached.",
+            "description": "The client's own instructions for this turn, added to the system\nprompt after the project's and the person's: an editor's ACP\nsession sends what it was opened with (`_meta.systemPrompt`) with\neach prompt. They reach the chat's own requests, not its subagents',\nand a client sends the same text each turn to keep the prompt cached.",
             "type": [
               "string",
               "null"
@@ -6497,7 +6497,7 @@
             "type": "boolean"
           },
           "instructions": {
-            "description": "The client's own instructions for this turn, added to the end of the\nsystem prompt after the project's and the person's: an editor's ACP\nsession sends what it was opened with (`_meta.systemPrompt`) with\neach prompt. They reach the chat's own requests, not its subagents',\nand a client sends the same text each turn to keep the prompt cached.",
+            "description": "The client's own instructions for this turn, added to the system\nprompt after the project's and the person's: an editor's ACP\nsession sends what it was opened with (`_meta.systemPrompt`) with\neach prompt. They reach the chat's own requests, not its subagents',\nand a client sends the same text each turn to keep the prompt cached.",
             "type": [
               "string",
               "null"
