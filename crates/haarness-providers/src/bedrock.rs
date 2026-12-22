@@ -36,7 +36,7 @@ type HmacSha256 = Hmac<Sha256>;
 
 /// Shown until the account's own list arrives, and whenever it cannot be read.
 const DEFAULT_MODELS: &[&str] = &[
-    "global.anthropic.claude-sonnet-5-5",
+    "global.anthropic.claude-sonnet-5-6",
     "global.anthropic.claude-haiku-5-5",
     "amazon.nova-pro-v1:0",
 ];

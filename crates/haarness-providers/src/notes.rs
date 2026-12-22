@@ -353,6 +353,8 @@ pub(crate) mod tests {
     #[test]
     fn notes_come_from_claude_5_5_and_fable_and_mythos_5() {
         for model in [
+            "claude-opus-5-6",
+            "claude-sonnet-5-6",
             "claude-opus-5-5",
             "claude-sonnet-5-5",
             "anthropic/claude-sonnet-5.5",

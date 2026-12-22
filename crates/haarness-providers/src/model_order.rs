@@ -120,6 +120,8 @@ mod tests {
             "openai/o4-mini",
             "openai/o3-pro",
             "openai/o3",
+            "anthropic/claude-opus-5.6",
+            "anthropic/claude-sonnet-5.6",
             "anthropic/claude-opus-5.5",
             "anthropic/claude-sonnet-5",
             "anthropic/claude-opus-4.6",

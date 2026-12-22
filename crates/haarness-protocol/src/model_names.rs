@@ -246,6 +246,8 @@ mod tests {
         for (id, name) in [
             ("apac.anthropic.claude-sonnet-5-5-v1:0", "Claude Sonnet 5.5"),
             ("us.anthropic.claude-sonnet-5-5-v1:0", "Claude Sonnet 5.5"),
+            ("global.anthropic.claude-opus-5-6", "Claude Opus 5.6"),
+            ("eu.anthropic.claude-sonnet-5-6", "Claude Sonnet 5.6"),
             ("anthropic.claude-opus-4-6-v1", "Claude Opus 4.6"),
             ("jp.anthropic.claude-opus-4-6-v1", "Claude Opus 4.6"),
             (

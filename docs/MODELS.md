@@ -121,6 +121,19 @@ but never a provider's page: confirming a price is a person's job. Fix or add th
 entry in haarness-cloud from the provider's page with today's `checked` date,
 then `--sync` copies the table here.
 
+## Claude 5.6: 2026-12-22
+
+Claude Opus 5.6 and Sonnet 5.6 came out on 2026-12-21. The facts below were probed against the live API
+on 2026-12-22, beside Anthropic's migration guides.
+
+| Area | Change |
+| --- | --- |
+| Models | `claude-opus-5-6` ($4/$20, cache reads $0.20, 5-minute writes $5) and `claude-sonnet-5-6` ($2/$10, $0.10, $2.50), 1M tokens in and 128,000 out, lead the Anthropic fallback list, and Bedrock's starts on `global.anthropic.claude-sonnet-5-6`. Every Claude price in the table was checked against Anthropic's page the same day. Haarness Cloud recommends Sonnet 5.6. |
+| Requests | They follow every rule of 5.5: adaptive thinking that can't be turned off, effort `low` to `max`, thinking bound to the conversation (`block_binding` with `drop_block`), no sampling parameters and no forced tool choice. Effort left unset means `medium` on both, where Sonnet 5.5 took `high`. |
+| Structured output | Claude's native JSON format answers 400 to a schema with an open object, a numeric bound, `maxItems`, `uniqueItems`, `oneOf` or a list of types beside an `enum`, on every model that has it, and 5.6 also to keywords outside JSON Schema (`nullable`, `x-order`). A workflow's schema was sent as written, so one with any of these failed. Haarness now sends the closest schema Claude takes, with refused limits said in the description, and checks the answer against the schema as written, as before. A schema the format can't say (a map with free keys, a recursive type, a condition, more than 24 optional properties) is asked for as a tool call. |
+| Answers | 5.6 can leave unfinished JSON in an earlier text block, so the last block is read, and can end with `schema_enforcement_failed`, after which the model is asked again. |
+| Message length | A model whose window isn't known yet (its list still loading) was taken as 128,000 tokens, and a longer message was refused before it was sent, though GPT-6.2 Sol takes a million. That guess can still start a compaction, but a message goes to the model, whose own refusal says what it takes. |
+
 ## Provider fixes and new models: 2026-12-21
 
 Failed turns from the week of 2026-12-14, and each provider's API checked against what Haarness

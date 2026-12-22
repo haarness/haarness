@@ -15,6 +15,9 @@ use serde_json::{Map, Value};
 /// properties with these names are accepted.
 const ROOT_COMBINERS: [&str; 3] = ["oneOf", "anyOf", "allOf"];
 
+/// The newest Haiku Haarness has seen, which still takes a forced tool choice.
+const NEWEST_HAIKU: (u32, u32) = (5, 5);
+
 static WARNED: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::default);
 
 /// Claude models that answer 400 to a forced tool choice (`any` or a named
@@ -30,7 +33,7 @@ pub(crate) fn refuses_forced_tool_choice(model: &str) -> bool {
     };
     match release.family.as_str() {
         "fable" | "mythos" => release.version >= (5, 1),
-        "haiku" => release.version > crate::anthropic::NEWEST_CLAUDE,
+        "haiku" => release.version > NEWEST_HAIKU,
         _ => release.version >= (5, 5),
     }
 }
@@ -457,6 +460,9 @@ mod tests {
             "claude-opus-5-5@20260901",
             "claude-sonnet-5-5[1m]",
             "claude-fable-5-1@20260801",
+            "claude-opus-5-6",
+            "anthropic/claude-sonnet-5.6",
+            "global.anthropic.claude-opus-5-6",
         ] {
             assert!(refuses_forced_tool_choice(model), "{model}");
         }

@@ -2883,9 +2883,12 @@ impl ModelProvider for OpenAiCompatibleProvider {
         // Opus 5.5, Sonnet 5.5 and Fable 5.1 refuse a forced tool choice. Haarness
         // routers turn `response_format` into Claude's native JSON output, which
         // the Anthropic adapter uses for these models too.
-        let native_json = structured_output.is_some()
-            && self.server_output_limit
-            && model.starts_with("anthropic/");
+        // A schema that output cannot say is asked for as a tool call.
+        let json_schema = structured_output
+            .as_ref()
+            .filter(|_| self.server_output_limit && model.starts_with("anthropic/"))
+            .and_then(crate::claude_output::claude_output_schema);
+        let native_json = json_schema.is_some();
         if let Some(schema) = structured_output.as_ref() {
             requested_tools.retain(|tool| tool.name != STRUCTURED_OUTPUT_TOOL_NAME);
             if !native_json {
@@ -2933,8 +2936,8 @@ impl ModelProvider for OpenAiCompatibleProvider {
                 .is_some_and(|name| name.to_ascii_lowercase().starts_with("qwen")))
             || ((self.id == "deepseek" || model.starts_with("deepseek/"))
                 && request.reasoning_effort.as_deref() != Some("none"));
-        if native_json {
-            body["response_format"] = json!({"type":"json_schema","json_schema":{"name":STRUCTURED_OUTPUT_TOOL_NAME,"schema":structured_output}});
+        if let Some(schema) = json_schema {
+            body["response_format"] = json!({"type":"json_schema","json_schema":{"name":STRUCTURED_OUTPUT_TOOL_NAME,"schema":schema}});
         } else if structured_output.is_some()
             && !crate::tool_schema::refuses_forced_tool_choice(&model)
             && !refuses_forced_while_thinking
@@ -3583,11 +3586,15 @@ impl ModelProvider for OpenAiCompatibleProvider {
                     }
                 }
             }
-            if native_json && !json_output.trim().is_empty() {
-                let value = serde_json::from_str(&json_output).map_err(|error| CoreError::Provider(format!("OpenAI-compatible provider returned invalid structured output: {error}")))?;
+            let reason = finish_reason.unwrap_or_else(||"incomplete".into());
+            // An answer Claude could not finish in the schema's shape is left
+            // out, and the runtime asks again.
+            if native_json
+                && reason != crate::claude_output::SCHEMA_NOT_MET
+                && let Some(value) = crate::claude_output::last_json(&json_output)
+            {
                 yield ProviderEvent::StructuredOutput(value);
             }
-            let reason = finish_reason.unwrap_or_else(||"incomplete".into());
             crate::log_blocked_finish(&provider_id, &reason, trace.id(), response_id.as_deref());
             yield ProviderEvent::Finished{reason};
             if let Some(error) = broken_after_finish {
@@ -7372,9 +7379,12 @@ mod tests {
         );
         let requests = state.0.lock();
         assert!(requests[0].get("tool_choice").is_none());
+        // Claude refuses an object the schema leaves open.
+        let mut closed = schema;
+        closed["additionalProperties"] = json!(false);
         assert_eq!(
             requests[0]["response_format"]["json_schema"]["schema"],
-            schema
+            closed
         );
         // Ordinary tools stay available; the structured-output tool is not offered.
         let names: Vec<_> = requests[0]["tools"]

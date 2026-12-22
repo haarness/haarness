@@ -187,6 +187,8 @@ const CATALOG: &[(&str, &[CatalogEntry])] = &[
             // Limits verified through Anthropic's live Models API on 2026-09-23.
             // A newly discovered release never inherits its family's price: list
             // it in the price table once its list price is published.
+            entry("claude-opus-5-6", 1_000_000, 128_000, None),
+            entry("claude-sonnet-5-6", 1_000_000, 128_000, None),
             entry("claude-opus-5-5", 1_000_000, 128_000, None),
             entry("claude-sonnet-5-5", 1_000_000, 128_000, None),
             entry("claude-haiku-5-5", 1_000_000, 128_000, None),
@@ -706,6 +708,8 @@ mod tests {
     #[test]
     fn current_flagships_are_priced() {
         for (provider, model, input, output) in [
+            ("anthropic", "claude-opus-5-6", 4.0, 20.0),
+            ("anthropic", "claude-sonnet-5-6", 2.0, 10.0),
             ("anthropic", "claude-opus-5-5", 4.0, 20.0),
             ("anthropic", "claude-sonnet-5-5", 2.0, 10.0),
             ("anthropic", "claude-haiku-5-5", 0.1, 0.5),

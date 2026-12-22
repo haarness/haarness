@@ -323,8 +323,9 @@ impl ModelProvider for AnthropicProvider {
                 .tools
                 .retain(|entry| entry.name != STRUCTURED_OUTPUT_TOOL_NAME);
             // Adaptive models use native JSON formatting, not a generated
-            // tool. Preserve their actual tool block on the side request.
-            if !adaptive {
+            // tool, where that can say the schema. Preserve their actual tool
+            // block on the side request.
+            if !adaptive || crate::claude_output::claude_output_schema(&schema).is_none() {
                 let tool = structured_output_tool(&schema);
                 request.tools.push(tool);
             }
@@ -352,7 +353,12 @@ impl ModelProvider for AnthropicProvider {
             .copied()
             .unwrap_or_else(|| adaptive_thinking(&request.model));
         let structured_output = request.output_schema;
-        let native_json = adaptive && structured_output.is_some();
+        // A schema the native format cannot say is asked for as a tool call.
+        let json_schema = structured_output
+            .as_ref()
+            .filter(|_| adaptive)
+            .and_then(crate::claude_output::claude_output_schema);
+        let native_json = json_schema.is_some();
         let mut requested_tools = request.tools;
         crate::tool_schema::retain_claude_compatible(&request.model, &mut requested_tools);
         if let Some(schema) = structured_output.as_ref() {
@@ -491,10 +497,11 @@ impl ModelProvider for AnthropicProvider {
             })
             .unwrap_or(8192);
         let mut body = json!({"model":request.model,"system":system,"messages":messages,"tools":tools,"max_tokens":8192,"stream":true});
-        if native_json {
-            body["output_config"]["format"] =
-                json!({"type":"json_schema", "schema":structured_output});
-        } else if structured_output.is_some() {
+        if let Some(schema) = json_schema {
+            body["output_config"]["format"] = json!({"type":"json_schema", "schema":schema});
+        } else if structured_output.is_some() && !adaptive {
+            // Adaptive models think beside the call, which Claude refuses to
+            // have forced; the runtime asks again for an answer they skip.
             body["tool_choice"] = json!({"type":"any"});
         }
         if adaptive {
@@ -681,6 +688,9 @@ impl ModelProvider for AnthropicProvider {
                         thinking_seen = false;
                         thinking_break = false;
                         words_since_call |= event["content_block"]["type"] == "text";
+                        // After Claude 5.5 the answer is the last text block;
+                        // one before it can hold JSON Claude did not finish.
+                        if event["content_block"]["type"] == "text" { json_output.clear(); }
                         if event["content_block"]["type"] == "tool_use" {
                             words_since_call = false;
                             // The arguments stream as JSON fragments, held
@@ -758,13 +768,17 @@ impl ModelProvider for AnthropicProvider {
                         };
                     }},
                     "message_stop" => {
-                        if native_json && !json_output.is_empty() {
-                            let value = serde_json::from_str(&json_output).map_err(|error| CoreError::Provider(format!("Anthropic returned invalid structured output: {error}")))?;
-                            yield ProviderEvent::StructuredOutput(value);
-                        }
                         // `refusal` is a stop like `end_turn` on the wire; the
                         // runtime fails the turn on it and keeps the partial text.
                         let reason = stop_reason.take().unwrap_or_else(|| "completed".into());
+                        // An answer Claude could not finish in the schema's
+                        // shape is left out, and the runtime asks again.
+                        if native_json
+                            && reason != crate::claude_output::SCHEMA_NOT_MET
+                            && let Some(value) = crate::claude_output::last_json(&json_output)
+                        {
+                            yield ProviderEvent::StructuredOutput(value);
+                        }
                         trace.mark_finished();
                         crate::log_blocked_finish(&provider_id, &reason, trace.id(), message_id.as_deref());
                         yield ProviderEvent::Finished { reason };
@@ -783,10 +797,6 @@ impl ModelProvider for AnthropicProvider {
         }))
     }
 }
-
-/// The newest Claude release Haarness has seen. A release past it takes the
-/// newest behaviour of every rule below until the live catalog says more.
-pub(crate) const NEWEST_CLAUDE: (u32, u32) = (5, 5);
 
 /// A Claude release read from its id under any vendor spelling:
 /// `claude-opus-5-5`, `anthropic/claude-sonnet-5.5`,
@@ -1028,9 +1038,11 @@ fn positive_u64(value: &Value) -> Option<u64> {
 
 pub(crate) fn preferred_models() -> Vec<ModelInfo> {
     vec![
+        model("claude-opus-5-6"),
+        model("claude-sonnet-5-6"),
+        model("claude-haiku-5-5"),
         model("claude-opus-5-5"),
         model("claude-sonnet-5-5"),
-        model("claude-haiku-5-5"),
         model("claude-fable-5-2"),
         model("claude-fable-5-1"),
         model("claude-fable-5"),
@@ -2559,6 +2571,98 @@ pub(crate) mod tests {
             "json_schema"
         );
         server.abort();
+    }
+
+    /// Claude 5.6 may leave unfinished JSON in an earlier text block, and ends
+    /// with `schema_enforcement_failed` when it cannot meet the schema. A
+    /// schema the native format refuses is asked for as a tool call instead.
+    #[tokio::test]
+    async fn structured_output_reads_the_last_block_and_leaves_out_one_that_failed() {
+        async fn reply(
+            State(state): State<FixtureState>,
+            Json(body): Json<Value>,
+        ) -> ([(axum::http::HeaderName, &'static str); 1], String) {
+            let failed = body["system"][0]["text"] == "fails";
+            state.0.lock().push(body);
+            let stop = if failed {
+                "schema_enforcement_failed"
+            } else {
+                "end_turn"
+            };
+            let events = [
+                json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+                json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"{\"count\":"}}),
+                json!({"type":"content_block_stop","index":0}),
+                json!({"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}),
+                json!({"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"{\"count\":3}"}}),
+                json!({"type":"content_block_stop","index":1}),
+                json!({"type":"message_delta","delta":{"stop_reason":stop},"usage":{"output_tokens":9}}),
+                json!({"type":"message_stop"}),
+            ];
+            let stream = events
+                .iter()
+                .map(|event| format!("data: {event}\n\n"))
+                .collect();
+            ([(CONTENT_TYPE, "text/event-stream")], stream)
+        }
+        let state = FixtureState::default();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let router = Router::new()
+            .route("/messages", post(reply))
+            .with_state(state.clone());
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let provider = AnthropicProvider::for_test(format!("http://{address}/messages"));
+        let ask = async |system: &str, schema: Value| {
+            let request = ProviderRequest {
+                model: "claude-sonnet-5-6".into(),
+                system: system.into(),
+                messages: vec![ProviderMessage::Text {
+                    role: "user".into(),
+                    content: "count".into(),
+                }],
+                tools: Vec::new(),
+                reasoning_effort: None,
+                parameters: haarness_core::RequestParameters::default(),
+                output_schema: Some(schema),
+            };
+            let stream = provider.stream(request, CancellationToken::new()).await;
+            let events: Vec<_> = stream.unwrap().collect().await;
+            events.into_iter().map(Result::unwrap).collect::<Vec<_>>()
+        };
+        let count = json!({"type":"object","properties":{"count":{"type":"integer","minimum":1}},"required":["count"]});
+        let answered = ask("works", count.clone()).await;
+        assert!(answered.iter().any(
+            |event| matches!(event, ProviderEvent::StructuredOutput(value) if *value == json!({"count":3}))
+        ));
+        let failed = ask("fails", count).await;
+        assert!(
+            !failed
+                .iter()
+                .any(|event| matches!(event, ProviderEvent::StructuredOutput(_)))
+        );
+        assert!(failed.iter().any(
+            |event| matches!(event, ProviderEvent::Finished { reason } if reason == "schema_enforcement_failed")
+        ));
+        let map = json!({"type":"object","additionalProperties":{"type":"string"}});
+        ask("map", map.clone()).await;
+        let requests = state.0.lock();
+        assert_eq!(
+            requests[0]["output_config"]["format"]["schema"],
+            json!({
+                "type":"object",
+                "properties":{"count":{"type":"integer","description":"minimum: 1"}},
+                "required":["count"],
+                "additionalProperties":false
+            })
+        );
+        assert!(requests[2]["output_config"].get("format").is_none());
+        assert!(requests[2].get("tool_choice").is_none());
+        assert_eq!(
+            requests[2]["tools"][0]["name"],
+            haarness_core::STRUCTURED_OUTPUT_TOOL_NAME
+        );
+        assert_eq!(requests[2]["tools"][0]["input_schema"], map);
     }
 
     #[tokio::test]

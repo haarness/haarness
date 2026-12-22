@@ -6,6 +6,7 @@ mod aws_config;
 mod aws_event_stream;
 mod bedrock;
 pub mod catalog;
+mod claude_output;
 mod cloud;
 #[cfg(test)]
 mod compatibility_tests;

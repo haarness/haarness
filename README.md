@@ -160,7 +160,7 @@ folder…**) to work in your code instead. See the
 ```sh
 haarness run "Summarize what this project does"
 git diff | haarness run "Review this change"
-haarness run -m anthropic/claude-sonnet-5-5 --file ./brief.pdf "Check the code against this brief"
+haarness run -m anthropic/claude-sonnet-5-6 --file ./brief.pdf "Check the code against this brief"
 haarness run --format json "List the open TODOs"   # newline-delimited JSON records
 ```
 
