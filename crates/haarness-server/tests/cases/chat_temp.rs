@@ -35,6 +35,28 @@ impl Drop for Fixture {
     }
 }
 
+/// Runs the test `name` of this file again in a process that has a `TMPDIR`,
+/// where this one has none, and says whether it did. A line read without the
+/// chat's folder takes `$TMPDIR` from the server's environment: macOS gives
+/// every program one, Linux often none.
+fn ran_with_a_temp_variable(name: &str) -> bool {
+    if std::env::var_os("TMPDIR").is_some() {
+        return false;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &format!("chat_temp::{name}"), "--nocapture"])
+        .env("TMPDIR", std::env::temp_dir())
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{stdout}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    true
+}
+
 /// A `shell.env` hook that gives the temp folder variables another value.
 struct Elsewhere;
 #[async_trait]
@@ -555,6 +577,9 @@ async fn child_agents_background_commands_a_person_and_a_workflow_share_the_chat
 /// so what it does with `$TMPDIR`, which asked nothing, stays there.
 #[tokio::test]
 async fn a_login_profile_cannot_move_the_chat_s_temp_folder() {
+    if ran_with_a_temp_variable("a_login_profile_cannot_move_the_chat_s_temp_folder") {
+        return;
+    }
     let fixture = Fixture::new();
     let home = fixture.0.join("home");
     std::fs::create_dir_all(home.join("mytmp")).unwrap();
@@ -598,6 +623,11 @@ async fn a_login_profile_cannot_move_the_chat_s_temp_folder() {
 /// before and asks, while `sh -c` keeps the chat's folder.
 #[tokio::test]
 async fn a_nested_bash_is_checked_as_before_since_bash_env_may_move_the_folder() {
+    if ran_with_a_temp_variable(
+        "a_nested_bash_is_checked_as_before_since_bash_env_may_move_the_folder",
+    ) {
+        return;
+    }
     let fixture = Fixture::new();
     let home = fixture.0.join("home");
     std::fs::create_dir_all(home.join("mytmp")).unwrap();
