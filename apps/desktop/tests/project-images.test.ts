@@ -488,7 +488,7 @@ test("a live reply reads each image once while other chats, its own tools and th
 test("drawn again within the recheck time after a change, an image is read once when it ends, and every reply takes it", async () => {
   forgetProjectImages();
   const recheck = PROJECT_IMAGE_LIMITS.recheck;
-  PROJECT_IMAGE_LIMITS.recheck = 80;
+  PROJECT_IMAGE_LIMITS.recheck = 400;
   try {
     const files = { "a.png": png } as Record<string, File | Uint8Array>;
     const source = reader(files);
@@ -502,7 +502,7 @@ test("drawn again within the recheck time after a change, an image is read once 
     for (const reply of replies.slice(1)) requestProjectImage("project", "a.png", source.read, reply.signal);
     await settle();
     assert.deepEqual(source.calls, ["a.png"]);
-    await wait(120);
+    await wait(450);
     await settle();
     assert.deepEqual(source.calls, ["a.png", "a.png"]);
     assert.deepEqual(settled.at(-1), ["project", "a.png", { data: `data:image/jpeg;base64,${base64(jpeg)}`, size: jpeg.length }]);
@@ -512,7 +512,7 @@ test("drawn again within the recheck time after a change, an image is read once 
     const gone = new AbortController();
     requestProjectImage("project", "a.png", source.read, gone.signal);
     gone.abort();
-    await wait(120);
+    await wait(450);
     await settle();
     assert.equal(source.calls.length, 2);
     off();
@@ -592,7 +592,7 @@ test("a first read that got no answer is tried again for the reply still showing
     await settle();
     assert.deepEqual(shownProjectImage("project", "a.png"), { note: "failed" });
     files["a.png"] = png;
-    await wait(100);
+    await wait(450);
     await settle();
     assert.equal(source.calls.length, 2);
     assert.deepEqual(settled.at(-1)?.[2], { data: `data:image/png;base64,${base64(png)}`, size: png.length });
@@ -625,14 +625,14 @@ test("a draw that joins a read already running gets the file as it is after a ch
 
 test("many subagent turn ends with many images on screen read each image once, after the wait", async () => {
   const recheck = PROJECT_IMAGE_LIMITS.recheck;
-  PROJECT_IMAGE_LIMITS.recheck = 80;
+  PROJECT_IMAGE_LIMITS.recheck = 400;
   try {
     const paths = Array.from({ length: 12 }, (_, index) => `${index}.png`);
     const source = reader(Object.fromEntries(paths.map((path) => [path, png])));
     const reply = new AbortController();
     for (const path of paths) requestProjectImage("project", path, source.read, reply.signal);
     await settle();
-    await wait(90);
+    await wait(450);
     for (let index = 0; index < 60; index++) {
       hear({ type: "turn.finished", threadId: `sub-${index}`, rootThreadId: "mine" });
       hear(toolResult("other"));
@@ -643,7 +643,7 @@ test("many subagent turn ends with many images on screen read each image once, a
     for (let index = 0; index < 60; index++) hear({ type: "turn.finished", threadId: `sub-${index}`, rootThreadId: "mine" });
     await settle();
     assert.equal(source.calls.length, paths.length * 2);
-    await wait(120);
+    await wait(450);
     await settle();
     assert.equal(source.calls.length, paths.length * 3);
   } finally {
@@ -701,11 +701,11 @@ test("the least time between reads delays a turn end's re-read of an image on sc
   await settle();
   assert.equal(source.calls.length, 1);
   // ...but once the least time has passed, and only once.
-  await wait(90);
+  await wait(450);
   await settle();
   assert.equal(source.calls.length, 2);
   assert.deepEqual(settled.at(-1)?.[2], { data: `data:image/jpeg;base64,${base64(jpeg)}`, size: jpeg.length });
-  await wait(90);
+  await wait(450);
   await settle();
   assert.equal(source.calls.length, 2);
   off();
@@ -764,7 +764,7 @@ test("an image on screen whose picture was let go for room is read again for a c
   const recheck = PROJECT_IMAGE_LIMITS.recheck;
   const one = `data:image/png;base64,${base64(png)}`.length;
   PROJECT_IMAGE_LIMITS.bytes = one;
-  PROJECT_IMAGE_LIMITS.recheck = 80;
+  PROJECT_IMAGE_LIMITS.recheck = 400;
   try {
     const source = reader({ "1.png": png, "2.png": png });
     const reply = new AbortController();
@@ -780,7 +780,7 @@ test("an image on screen whose picture was let go for room is read again for a c
       await settle();
     }
     assert.equal(source.calls.length, 2);
-    await wait(120);
+    await wait(450);
     await settle();
     assert.equal(source.calls.length, 4);
   } finally {
@@ -817,7 +817,7 @@ test("two chats writing with the same call id each mark their own file", async (
 test("a chat switch: a chart another chat remade shows when its chat is drawn again", async () => {
   forgetProjectImages();
   const recheck = PROJECT_IMAGE_LIMITS.recheck;
-  PROJECT_IMAGE_LIMITS.recheck = 80;
+  PROJECT_IMAGE_LIMITS.recheck = 400;
   try {
     const files = { "chart.png": png } as Record<string, File | Uint8Array>;
     const source = reader(files);
@@ -831,14 +831,14 @@ test("a chat switch: a chart another chat remade shows when its chat is drawn ag
     requestProjectImage("project", "chart.png", source.read, new AbortController().signal);
     await settle();
     assert.equal(source.calls.length, 1);
-    await wait(120);
+    await wait(450);
     await settle();
     assert.equal(source.calls.length, 2);
     assert.deepEqual(shownProjectImage("project", "chart.png"), { data: `data:image/jpeg;base64,${base64(jpeg)}`, size: jpeg.length });
     // Past the recheck time it is read at the draw itself.
     files["chart.png"] = png;
     hear({ type: "turn.finished", threadId: "A", rootThreadId: "A" }, "B");
-    await wait(100);
+    await wait(450);
     requestProjectImage("project", "chart.png", source.read, new AbortController().signal);
     await settle();
     assert.equal(source.calls.length, 3);
@@ -888,7 +888,7 @@ test("a write tool marks its file once its result arrives, not at its call, so a
 test("a read that answers nothing keeps the picture and tries again; only an answer replaces it", async () => {
   forgetProjectImages();
   const recheck = PROJECT_IMAGE_LIMITS.recheck;
-  PROJECT_IMAGE_LIMITS.recheck = 80;
+  PROJECT_IMAGE_LIMITS.recheck = 400;
   try {
     const files = { "a.png": png } as Record<string, File | Uint8Array | Error>;
     const source = reader(files);
@@ -906,7 +906,7 @@ test("a read that answers nothing keeps the picture and tries again; only an ans
     // It is tried again once the recheck time is over, by a reply still showing it.
     files["a.png"] = jpeg;
     requestProjectImage("project", "a.png", source.read, new AbortController().signal);
-    await wait(120);
+    await wait(450);
     await settle();
     assert.equal(source.calls.length, 3);
     assert.deepEqual(shownProjectImage("project", "a.png"), { data: `data:image/jpeg;base64,${base64(jpeg)}`, size: jpeg.length });

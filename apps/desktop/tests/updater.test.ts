@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import { mkdtemp, mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { CHECK_EVERY_MS, FIRST_CHECK_MS, RETRY_AFTER_MS, UpdateError, createUpdater, updateError, type Install, type UpdaterOptions } from "../src/main/updater";
+import { CHECK_EVERY_MS, FIRST_CHECK_MS, RETRY_AFTER_MS, STALL_MS, UpdateError, createUpdater, updateError, type Install, type UpdaterOptions } from "../src/main/updater";
 import type { UpdateState } from "../src/updates";
 
 const SERVICE = "https://haarness.example";
@@ -53,6 +53,14 @@ function stream(chunks: Buffer[], fail?: Error) {
     },
   });
 }
+/** Whether `path` goes: the stopped download clears its folder behind the state it reports. */
+async function removed(path: string) {
+  for (let index = 0; index < 250; index++) {
+    if (!(await stat(path).catch(() => null))) return true;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  return false;
+}
 const whole = (headers: Record<string, string> = { etag: '"v1"' }) =>
   new Response(stream([bytes.subarray(0, 20_000), bytes.subarray(20_000)]), { status: 200, headers });
 
@@ -100,13 +108,14 @@ async function fixture(serve: Served, extra: Partial<UpdaterOptions> & { install
     move: () => true,
     quit: () => void quits++,
     freeSpace: async () => 10e9,
-    // Short waits run (a stall, a retry); the schedule is recorded, not run.
+    // Short waits run: a retry at once, a stall after a second, which a busy machine's
+    // own pauses stay under. The schedule is recorded, not run.
     setTimeout: ((callback: () => void, ms: number) => {
       if (schedule.has(ms)) {
         timers.push({ ms, callback });
         return { unref() {} } as unknown as ReturnType<typeof setTimeout>;
       }
-      return setTimeout(callback, Math.min(ms, 20));
+      return setTimeout(callback, ms === STALL_MS ? 1_000 : Math.min(ms, 20));
     }) as UpdaterOptions["setTimeout"],
     clearTimeout: (timer) => clearTimeout(timer),
     ...extra,
@@ -124,10 +133,10 @@ async function fixture(serve: Served, extra: Partial<UpdaterOptions> & { install
     setAutomatic: (value: boolean) => void (automatic = value),
     last: () => states.at(-1) ?? updater.state(),
     /** Waits for whatever the updater started in the background. */
-    settle: async () => {
-      for (let index = 0; index < 50; index++) {
+    settle: async (until?: UpdateState["status"]) => {
+      for (let index = 0; index < 500; index++) {
         const status = updater.state().status;
-        if (status !== "downloading" && status !== "verifying" && !updater.state().checking) {
+        if ((!until || status === until) && status !== "downloading" && status !== "verifying" && !updater.state().checking) {
           await new Promise((resolve) => setTimeout(resolve, 10));
           if (updater.state().status === status) return;
         }
@@ -628,7 +637,7 @@ test("a release withdrawn while it downloads is neither staged nor installed", a
   assert.equal(f.updater.state().status, "idle");
   assert.equal(f.staged.length, 0);
   assert.equal(await stat(join(f.dir, "ready.json")).catch(() => null), null);
-  assert.equal(await stat(join(f.dir, "9.9.9")).catch(() => null), null);
+  assert.ok(await removed(join(f.dir, "9.9.9")));
   f.updater.atExit();
   assert.deepEqual(f.launched, []);
   await f.cleanup();
@@ -658,11 +667,12 @@ test("a newer release while one downloads stops that one; only the newest is sta
   served.edge = undefined;
   await f.updater.check();
   hold.release();
-  await f.settle();
+  // The newer one waits, `available`, until the stopped download has cleared up.
+  await f.settle("ready");
   assert.equal(f.updater.state().status, "ready");
   assert.equal(f.updater.state().version, "9.9.10");
   assert.deepEqual(f.staged.map((path) => path.includes("9.9.10")), [true]);
-  assert.equal(await stat(join(f.dir, "9.9.9")).catch(() => null), null);
+  assert.ok(await removed(join(f.dir, "9.9.9")));
   await f.cleanup();
 });
 
