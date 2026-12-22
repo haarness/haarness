@@ -1133,6 +1133,21 @@ fn http_status(lower: &str) -> Option<u16> {
     })
 }
 
+/// What a person reads when their OpenAI API account cannot pay. A ChatGPT
+/// plan does not pay for the API, which surprises many who paste a key, and
+/// Haarness can sign in with ChatGPT instead.
+const OPENAI_OUT_OF_CREDIT: &str = "Your OpenAI API account has no credit left, or has reached its spending limit. Add credit at platform.openai.com/settings/organization/billing, or connect OpenAI by signing in with ChatGPT instead: a ChatGPT plan doesn't pay for API keys.";
+
+/// OpenAI's refusal of an API account with no credit (`credit_balance_exhausted`),
+/// or with none or at the spending limit set for it (`insufficient_quota`), on
+/// every model at once: no wait helps. It comes as an HTTP error or within
+/// the stream. Through a router the account is the router's, so only OpenAI's
+/// own answer is worded as the person's.
+fn openai_out_of_credit(raw: &str) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    lower.contains("insufficient_quota") || lower.contains("credit_balance_exhausted")
+}
+
 fn is_provider_usage_limit(error: &CoreError) -> bool {
     let CoreError::Provider(message) = error else {
         return false;
@@ -1145,6 +1160,7 @@ fn is_provider_usage_limit(error: &CoreError) -> bool {
         "rate_limit",
         "quota exceeded",
         "insufficient_quota",
+        "credit_balance_exhausted",
         "resource_exhausted",
         "usage limit",
         // Haarness Cloud's credits, held by the account's other requests until
@@ -3040,6 +3056,9 @@ fn describe_error(error: &CoreError, provider: Option<&str>) -> String {
             provider.unwrap_or("The provider")
         );
     }
+    if provider == Some("OpenAI") && openai_out_of_credit(raw) {
+        return OPENAI_OUT_OF_CREDIT.into();
+    }
     if let Some((message, code, kind)) = provider_error_fields(raw) {
         let label = code.or_else(|| {
             kind.as_ref()
@@ -3081,6 +3100,16 @@ fn describe_error(error: &CoreError, provider: Option<&str>) -> String {
         return format!(
             "{} can't reach this model's provider right now. Try again in a moment, or choose another model.",
             provider.unwrap_or("The router")
+        );
+    }
+    // Nothing listens at an address on this computer: the person's own model
+    // server has stopped, which no network check finds.
+    if refused_on_this_machine(error)
+        && let Some(host) = request_host(raw)
+    {
+        return format!(
+            "{} isn't running at {host}. Start it on the computer this chat runs on, then send your message again.",
+            provider.unwrap_or("The model server")
         );
     }
     if lower.contains("error sending request")
@@ -3259,15 +3288,6 @@ fn describe_error(error: &CoreError, provider: Option<&str>) -> String {
                 grouped_number(limit)
             ),
         };
-    }
-    // OpenAI's `insufficient_quota` is an API account with no credit, or at
-    // the spending limit set for it, on every model at once: no wait helps.
-    // A ChatGPT plan does not pay for the API, which surprises many who paste
-    // a key, and Haarness can sign in with ChatGPT instead.
-    // Through a router the account is the router's, so only OpenAI's own
-    // answer is worded so.
-    if provider == Some("OpenAI") && lower.contains("insufficient_quota") {
-        return "Your OpenAI API account has no credit left, or has reached its spending limit. Add credit at platform.openai.com/settings/organization/billing, or connect OpenAI by signing in with ChatGPT instead: a ChatGPT plan doesn't pay for API keys.".into();
     }
     if is_provider_usage_limit(error) {
         // The provider's own words say which limit and what helps; a bare
@@ -12740,29 +12760,38 @@ impl RunnerTask {
                 if self.config.compaction.enabled && !has_unconsumed_queued && !summary_failed {
                     let provider_models = self.providers.models(provider_id);
                     let model_info = model_metadata(&provider_models, &model);
-                    let budget = learned_compaction_limit(
-                        &self.config.compaction,
-                        self.request_ceilings.get(provider_id, &model),
-                        model_info,
-                    );
+                    let ceiling = self.request_ceilings.get(provider_id, &model);
+                    let budget =
+                        learned_compaction_limit(&self.config.compaction, ceiling, model_info);
+                    // Neither its catalog nor a refusal says what the model
+                    // takes: the budget is a guess, which may start a
+                    // compaction but not refuse the person's message.
+                    let guessed = ceiling.context_window(stated_window(model_info)).is_none()
+                        && ceiling.prompt.is_none();
                     let context = tokens::context(&items, Tokenizer::for_model(&model)).tokens;
                     if just_compacted {
                         compacted_at = Some(context);
                     }
-                    if !just_compacted
-                        && compactions_unanswered < MAX_COMPACTIONS_UNANSWERED
-                        && context > budget
-                        && compacted_at.is_none_or(|after| {
-                            context >= after.saturating_add(budget / COMPACTION_REGROWTH_DIVISOR)
-                        })
-                    {
+                    let fits = if context > budget {
                         request_fits(
                             &self.config.compaction,
                             &items,
                             Some(budget),
                             Tokenizer::for_model(&model),
                             1.0,
-                        )?;
+                        )
+                    } else {
+                        Ok(())
+                    };
+                    if !just_compacted
+                        && compactions_unanswered < MAX_COMPACTIONS_UNANSWERED
+                        && context > budget
+                        && compacted_at.is_none_or(|after| {
+                            context >= after.saturating_add(budget / COMPACTION_REGROWTH_DIVISOR)
+                        })
+                        && !(guessed && fits.is_err())
+                    {
+                        fits?;
                         self.set_status("compacting", None);
                         let summary = match summarize_context(
                             &provider,
@@ -30802,7 +30831,11 @@ mod tests {
         );
         assert_eq!(
             super::describe_error(&refused, Some("Local models")),
-            "Could not reach Local models at 127.0.0.1:9 (connection refused). Check the network connection and provider endpoint, then retry."
+            "Local models isn't running at 127.0.0.1:9. Start it on the computer this chat runs on, then send your message again."
+        );
+        assert_eq!(
+            super::describe_error(&refused, None),
+            "The model server isn't running at 127.0.0.1:9. Start it on the computer this chat runs on, then send your message again."
         );
         // A refused local port is retried once (a server still starting),
         // not for half a minute; a remote one keeps its backoff.
@@ -30819,6 +30852,14 @@ mod tests {
         assert!(super::refused_on_this_machine(&CoreError::Provider(
             "error sending request for url (http://[::1]:1234/v1): connection refused".into()
         )));
+        // OpenAI ends the stream with this one, so it carries no HTTP status.
+        let spent = CoreError::Provider(
+            r#"{"type":"error","error":{"type":"invalid_request_error","code":"credit_balance_exhausted","message":"You have no credits remaining. Add credits to continue using the API at https://platform.openai.com."}}"#.into(),
+        );
+        assert_eq!(
+            super::describe_error(&spent, Some("OpenAI")),
+            super::OPENAI_OUT_OF_CREDIT
+        );
         assert_eq!(
             super::user_facing_error(&CoreError::Provider("HTTP 429: insufficient_quota".into())),
             "Provider rate limit or quota reached. Wait and retry, or check the account quota."

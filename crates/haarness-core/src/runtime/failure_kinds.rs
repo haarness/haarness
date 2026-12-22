@@ -252,6 +252,7 @@ impl FailureKind {
                 "kept breaking off mid-answer",
                 "broke off before it answered",
                 "isn't running. start it",
+                "isn't running at ",
                 "turned this request away from this connection",
             ])
         {
@@ -666,6 +667,12 @@ mod tests {
                 &custom,
                 "acme-1",
                 Network,
+            ),
+            (
+                r#"{"type":"error","error":{"type":"invalid_request_error","code":"credit_balance_exhausted","message":"You have no credits remaining. Add credits to continue using the API at https://platform.openai.com."}}"#,
+                &openai,
+                "gpt-6.2-sol",
+                Quota,
             ),
             (
                 "error decoding response body: connection reset by peer",
