@@ -59,6 +59,33 @@ pub(crate) enum RecordedProcess {
     Unknown,
 }
 
+/// How sure it is that a record's server still runs, for a client that would
+/// send the record's token to its address. The surer one is the greater.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Standing {
+    /// This system cannot tell (Windows), and the record was written since it
+    /// last started.
+    Possible,
+    /// Its process is still the one that wrote the record.
+    Confirmed,
+}
+
+/// The [`Standing`] of a record written at `written` whose process reads as
+/// `process`; `None` when its token must not be sent. `booted` is when this
+/// system last started, where that is all there is to go by: elsewhere a
+/// process that cannot be told from the server is not taken for it.
+pub(crate) fn standing_of(
+    process: RecordedProcess,
+    written: Option<SystemTime>,
+    booted: Option<SystemTime>,
+) -> Option<Standing> {
+    match process {
+        RecordedProcess::Server => Some(Standing::Confirmed),
+        RecordedProcess::Other => None,
+        RecordedProcess::Unknown => (written? >= booted?).then_some(Standing::Possible),
+    }
+}
+
 /// How a process is read: [`SYSTEM_PROBE`], or a test's stand-ins.
 #[cfg(unix)]
 pub(crate) struct ProcessProbe {
@@ -81,6 +108,16 @@ pub(crate) const SYSTEM_PROBE: ProcessProbe = ProcessProbe {
 };
 
 impl RuntimeDiscovery {
+    /// How sure it is that this record's server still runs ([`standing_of`]);
+    /// `written` is when the record file was last written.
+    pub(crate) fn standing(&self, written: Option<SystemTime>) -> Option<Standing> {
+        #[cfg(windows)]
+        let booted = haarness_opentui::last_boot();
+        #[cfg(not(windows))]
+        let booted = None;
+        standing_of(self.recorded_process(written), written, booted)
+    }
+
     /// Whether process `pid` is still the daemon that wrote this record, read
     /// the system's way; `written` is when the record file was last written.
     #[cfg(unix)]
@@ -250,6 +287,13 @@ fn same_executable_name(name: &str, recorded: &str) -> bool {
 
 pub(crate) fn read_runtime_file(path: &Path) -> Result<RuntimeDiscovery> {
     Ok(serde_json::from_slice(&fs::read(path)?)?)
+}
+
+/// When the record in `path` was last written.
+pub(crate) fn written_at(path: &Path) -> Option<SystemTime> {
+    fs::metadata(path)
+        .and_then(|metadata| metadata.modified())
+        .ok()
 }
 
 pub(crate) fn comparable_workspace(workspace: &Path) -> PathBuf {
@@ -434,6 +478,32 @@ mod tests {
             ..unread
         };
         assert_eq!(newer.recorded_process_with(written, &ended), Other);
+    }
+
+    /// Where a process cannot be told apart (Windows), a record counts when it
+    /// was written since the system started, and less than a confirmed one;
+    /// where it can (no boot time is given), only a confirmed one counts.
+    #[test]
+    fn a_record_counts_when_its_server_is_confirmed_or_may_run_since_the_last_start() {
+        use RecordedProcess::{Other, Server, Unknown};
+        let at = |seconds| Some(UNIX_EPOCH + std::time::Duration::from_secs(seconds));
+        let booted = at(1_000);
+        for (process, written, booted, expected) in [
+            (Server, at(2_000), booted, Some(Standing::Confirmed)),
+            (Server, None, None, Some(Standing::Confirmed)),
+            (Other, at(2_000), booted, None),
+            (Unknown, at(2_000), booted, Some(Standing::Possible)),
+            (Unknown, at(999), booted, None),
+            (Unknown, None, booted, None),
+            (Unknown, at(2_000), None, None),
+        ] {
+            assert_eq!(
+                standing_of(process, written, booted),
+                expected,
+                "{process:?} {written:?} {booted:?}"
+            );
+        }
+        assert!(Standing::Confirmed > Standing::Possible);
     }
 
     #[test]

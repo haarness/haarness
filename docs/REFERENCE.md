@@ -263,10 +263,15 @@ headless attach also support `--fork`, which clones the chosen session before
 new work. An explicit attach validates the server identity, API schema, and
 required history capability before opening. Given no token or password, it
 uses the token a project's server on this computer keeps in its private
-record, found by the server's address from any folder; an attach registers no
-folder as a project. Local PDF/image/audio/video media
-selected by an attach client is bounded to 20 MiB and uploaded inline, so the server never attempts
-to read a path that exists only on the client machine.
+record, found from any folder by the exact address the server printed
+(`http://127.0.0.1:<port>`); an attach registers no folder as a project. Only a
+loopback address is looked up: for a server listening on the network
+(`--host 0.0.0.0`), give `--token` or `--password`. The record of a server that
+has ended is not used; on Windows, where that cannot be told, the newest record
+with the address is, if it was written since Windows last started. Local
+PDF/image/audio/video media selected by an attach client is bounded to 20 MiB
+and uploaded inline, so the server never attempts to read a path that exists
+only on the client machine.
 
 Servers bind loopback by default. An explicit `haarness serve` on loopback accepts
 connections without credentials unless `--password` / `HAARNESS_SERVER_PASSWORD` is set.
@@ -290,10 +295,13 @@ Linux with SIGTERM, then SIGKILL, and only while its process is still that serve
 the runtime record keeps when the server started, so a program the system later
 gave the same pid (after a crash or a restart) is never signalled. A record written
 by 0.1.23 or older counts only for a process running the executable it names that
-started before the record was written. When the recorded server has ended and a new
-one is starting, `serve --stop` waits up to 10 seconds for the new one to listen and
-stops it then; if it does not, or if the process cannot be read to tell, nothing is
-stopped and the command says why. `serve --yolo` refuses while a server runs: it
+started before the record was written. On macOS and Linux, finding or starting a
+folder's server (Desktop, the terminal UI, `run`, `serve`) sends nothing to the
+address of a recorded server that has ended: another program may have its port by
+then. When the recorded server has ended and a new one is starting, `serve --stop`
+waits up to 10 seconds for the new one to listen and stops it then; if it does not,
+or if the process cannot be read to tell, nothing is stopped and the command says
+why. `serve --yolo` refuses while a server runs: it
 cannot change how that server approves.
 
 Desktop's **Connect to server** form requires only a Server URL. Name is optional,

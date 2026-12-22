@@ -106,8 +106,15 @@ fi
 tmux send-keys -l -t "$session":tui.0 '/terminal'
 tmux send-keys -t "$session":tui.0 Enter
 # The chat shows none of the terminal's output: only the server's replay of it
-# into the reopened terminal can bring the line back.
+# into the reopened terminal can bring the line back. That takes under a second
+# on a busy machine: one that takes 10 waited for a timeout or a retry.
+reopened="$(date +%s)"
 wait_for 'TMUX_TUI_PTY' "The TUI did not reconstruct PTY output after detach/reconnect"
+replayed="$(($(date +%s) - reopened))"
+if [ "$replayed" -gt 10 ]; then
+  echo "The TUI took $replayed s to reconstruct PTY output after detach/reconnect" >&2
+  exit 1
+fi
 
 # A program that turns on application cursor keys (vim, less, htop) reads the
 # arrows as ESC O A, as the xterm-256color entry says they are sent.

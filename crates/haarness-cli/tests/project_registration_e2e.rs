@@ -23,6 +23,7 @@ use serde_json::{Value, json};
 use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use uuid::Uuid;
@@ -365,6 +366,77 @@ fn attaching_without_a_token_uses_the_project_servers_record_and_registers_nothi
     let canonical_project = dunce::canonicalize(&project).unwrap().display().to_string();
     assert_eq!(fixture.registry_paths(), [canonical_project]);
     assert_eq!(fixture.runtime_records().len(), 1);
+}
+
+/// A stand-in for the proxy `HTTP_PROXY` names: it notes the head of each
+/// request it is sent, and answers none.
+fn proxy() -> (String, Arc<Mutex<Vec<String>>>) {
+    use std::io::{BufRead as _, BufReader};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind the proxy");
+    let address = format!("http://{}", listener.local_addr().expect("its address"));
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let noted = requests.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let head: Vec<String> = BufReader::new(stream)
+                .lines()
+                .map_while(Result::ok)
+                .take_while(|line| !line.is_empty())
+                .collect();
+            noted.lock().unwrap().push(head.join("\n"));
+        }
+    });
+    (address, requests)
+}
+
+/// A server's token never reaches the proxy the environment names. An attach
+/// to a server listening on every address, by the `http://0.0.0.0:<port>` it
+/// printed, sent it there: that address takes `--token` or `--password`. And
+/// a server on this computer is reached directly.
+#[test]
+fn an_attach_sends_no_servers_token_through_a_proxy() {
+    let mut fixture = Fixture::new("attach-proxy");
+    let project = fixture.real_project.clone();
+    let (url, token, _) = fixture.connect(&project, false);
+    let (proxy, requests) = proxy();
+    // The record a server listening on every address writes: this one's, but
+    // for the address (nothing here listens on the network).
+    let everywhere = url.replace("127.0.0.1", "0.0.0.0");
+    let mut record: Value =
+        serde_json::from_slice(&std::fs::read(&fixture.runtime_records()[0]).unwrap()).unwrap();
+    record["url"] = json!(everywhere);
+    let folder = fixture.data.join("cache/workspaces/everywhere");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("runtime.json"), record.to_string()).unwrap();
+
+    let attach = |arguments: &[&str]| {
+        fixture
+            .haarness(&project)
+            .env("HTTP_PROXY", &proxy)
+            .env("http_proxy", &proxy)
+            .env_remove("NO_PROXY")
+            .env_remove("no_proxy")
+            .args(["run", "--attach"])
+            .args(arguments)
+            .arg("past the proxy")
+            .output()
+            .expect("run --attach")
+    };
+    let unasked = attach(&[&everywhere]);
+    let given = attach(&[&everywhere, "--token", &token]);
+    let local = attach(&[&url]);
+    let requests = requests.lock().unwrap();
+    assert!(requests.is_empty(), "the proxy was sent {requests:#?}");
+    assert!(!unasked.status.success());
+    // Refused by the server itself, which listens on loopback only.
+    let given = String::from_utf8_lossy(&given.stderr);
+    assert!(given.contains("loopback host/origin required"), "{given}");
+    assert!(
+        local.status.success(),
+        "{}",
+        String::from_utf8_lossy(&local.stderr)
+    );
+    assert!(String::from_utf8_lossy(&local.stdout).contains("Echo: past the proxy"));
 }
 
 #[test]

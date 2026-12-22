@@ -209,15 +209,29 @@ impl ApiEndpoint {
             headers.insert(AUTHORIZATION, HeaderValue::from_str(&value)?);
         }
         let stream_headers = headers.clone();
+        // A server on this computer is reached directly: a proxy the
+        // environment names would be sent its token, and mostly cannot reach
+        // it. `0.0.0.0` and `::`, as a server listening on every address
+        // prints its own, reach this computer too.
+        let unspecified = match url.host() {
+            Some(url::Host::Ipv4(address)) => address.is_unspecified(),
+            Some(url::Host::Ipv6(address)) => address.is_unspecified(),
+            _ => false,
+        };
+        let direct = unspecified || loopback(&url);
+        let client = || {
+            let client = reqwest::Client::builder();
+            if direct { client.no_proxy() } else { client }
+        };
         Ok(Self {
             base: server.trim_end_matches('/').into(),
             auth,
-            client: reqwest::Client::builder()
+            client: client()
                 .default_headers(headers)
                 .connect_timeout(Duration::from_secs(3))
                 .timeout(Duration::from_secs(15))
                 .build()?,
-            stream_client: reqwest::Client::builder()
+            stream_client: client()
                 .default_headers(stream_headers)
                 .connect_timeout(Duration::from_secs(3))
                 .build()?,
@@ -2724,7 +2738,8 @@ fn unanswered_error(error: reqwest::Error) -> anyhow::Error {
 }
 
 /// Whether `url` is on this computer: `localhost` or a loopback address.
-fn loopback(url: &reqwest::Url) -> bool {
+#[must_use]
+pub fn loopback(url: &reqwest::Url) -> bool {
     url.host().is_some_and(|host| match host {
         url::Host::Domain(name) => name == "localhost",
         url::Host::Ipv4(address) => address.is_loopback(),

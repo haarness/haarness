@@ -341,7 +341,9 @@ const LAUNCH_FAILED: &str = "turn launch failed: ";
 
 /// How long a new turn waits for a chat's turn that is already stored as
 /// ended to let the chat go (it publishes its end, then runs any failure
-/// hook) before it is refused as busy after all.
+/// hook) before it is refused as busy after all. Counted from before it
+/// takes the chat's admission lock, and well inside a client's own 15 s
+/// limit for a request.
 const ENDED_TURN_RELEASE: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// The transcript line for a turn the runtime had to stop.
@@ -8969,6 +8971,38 @@ impl AgentRuntime {
             .await
     }
 
+    /// Whether a message sent while `turn` holds chat `thread_id` is what the
+    /// chat runs next. A turn already stored as ended, which a client may have
+    /// read or heard of, is only finishing up (its last events, a failure
+    /// hook) before it lets the chat go, so a message sent now is not refused
+    /// as if that turn still ran. Unless something sent earlier starts then:
+    /// a queued message (a paused queue starts none), or the answer to the
+    /// steering the turn was stopped with.
+    async fn is_next_after(&self, thread_id: ThreadId, turn: TurnId) -> bool {
+        let ended = self.repository.get_turn(turn).await.is_ok_and(|turn| {
+            matches!(
+                turn.status,
+                TurnStatus::Completed | TurnStatus::Failed | TurnStatus::Interrupted
+            )
+        });
+        ended
+            && !self.owes_answer(thread_id, turn)
+            && (self.queue_pauses.contains_key(&thread_id)
+                || self
+                    .repository
+                    .input_queue(thread_id)
+                    .await
+                    .is_ok_and(|queue| queue.items.is_empty()))
+    }
+
+    /// Whether `turn` was stopped with steering unanswered and the turn that
+    /// answers it has not started yet.
+    fn owes_answer(&self, thread_id: ThreadId, turn: TurnId) -> bool {
+        self.answers_owed
+            .get(&thread_id)
+            .is_some_and(|owed| *owed == turn)
+    }
+
     /// What became of request `request` of chat `thread_id` if a person
     /// steered it into a running turn (see [`SteeredInput`]). One the store
     /// reads as unread is taken still while a stop with `resume` that ended
@@ -8981,10 +9015,7 @@ impl AgentRuntime {
         let found = self.repository.steered_input(thread_id, request).await?;
         if let Some(SteeredInput::Unread { message, .. }) = &found
             && let Some(turn) = message.turn_id
-            && self
-                .answers_owed
-                .get(&thread_id)
-                .is_some_and(|owed| *owed == turn)
+            && self.owes_answer(thread_id, turn)
         {
             return Ok(Some(SteeredInput::Taken(
                 self.repository.get_turn(turn).await?,
@@ -9167,8 +9198,11 @@ impl AgentRuntime {
         // durable turn creation, event publication, and active-map install.
         // Two simultaneous requests must not both pass the empty-map check.
         let admission_lock = turn_admission_lock(&self.turn_admissions, thread_id);
-        let admission_guard = admission_lock.lock().await;
         let release_deadline = tokio::time::Instant::now() + ENDED_TURN_RELEASE;
+        let busy = || CoreError::Conflict(crate::CHAT_BUSY.into());
+        let mut admission_guard = admission_lock.lock().await;
+        // The ended turn this message waits for to let the chat go.
+        let mut waited_for = None;
         while let Some(active) = self
             .active
             .get(&thread_id)
@@ -9179,30 +9213,43 @@ impl AgentRuntime {
             }
             // Made before the turn is read, so a release from here on wakes it.
             let changed = active.changed.notified();
-            // A turn already stored as ended, which a client may have read
-            // or heard of, is only finishing up (its last events, a failure
-            // hook) before it lets the chat go: a message sent now is the
-            // chat's next turn, not one refused as if the turn still ran.
-            let ended = self.repository.get_turn(active.id).await.is_ok_and(|turn| {
-                matches!(
-                    turn.status,
-                    TurnStatus::Completed | TurnStatus::Failed | TurnStatus::Interrupted
-                )
-            });
-            if !ended {
-                return Err(CoreError::Conflict(crate::CHAT_BUSY.into()));
+            match waited_for {
+                // Woken while that turn still holds the chat.
+                Some(ended) if ended == active.id => {}
+                // Another message became the chat's turn meanwhile. This one
+                // was not sent after that turn, however soon it ends.
+                Some(_) => return Err(busy()),
+                None => {
+                    let next = tokio::time::timeout_at(
+                        release_deadline,
+                        self.is_next_after(thread_id, active.id),
+                    );
+                    if !next.await.unwrap_or(false) {
+                        return Err(busy());
+                    }
+                    waited_for = Some(active.id);
+                }
             }
             let holding = self
                 .active
                 .get(&thread_id)
                 .is_some_and(|current| current.id == active.id);
-            if holding
-                && tokio::time::timeout_at(release_deadline, changed)
+            if holding {
+                // Without the chat's lock, so that messages waiting together,
+                // and whatever else takes the lock, do not wait in turn.
+                drop(admission_guard);
+                tokio::time::timeout_at(release_deadline, changed)
                     .await
-                    .is_err()
-            {
-                return Err(CoreError::Conflict(crate::CHAT_BUSY.into()));
+                    .map_err(|_| busy())?;
+                admission_guard = tokio::time::timeout_at(release_deadline, admission_lock.lock())
+                    .await
+                    .map_err(|_| busy())?;
             }
+        }
+        // The turn it waited for was stopped with steering unanswered, which
+        // shows only once that turn has closed: its answer starts first.
+        if waited_for.is_some_and(|ended| self.owes_answer(thread_id, ended)) {
+            return Err(busy());
         }
         // A shutdown under way starts nothing: what waited at a turn's gate
         // as it closed, a background result that arrived then, a queued

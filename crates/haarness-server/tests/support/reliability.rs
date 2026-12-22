@@ -801,6 +801,288 @@ async fn reliability_a_new_turn_sent_once_the_last_reads_as_ended_starts() {
     std::fs::remove_dir_all(directory).unwrap();
 }
 
+/// Hooks whose `StopFailure` holds a failed turn until the test lets it go.
+fn gated_hooks() -> Arc<Hooks> {
+    Arc::new(Hooks {
+        failure_gate: Some((tokio::sync::Notify::new(), tokio::sync::Notify::new())),
+        ..Hooks::default()
+    })
+}
+
+/// Waits until `failed` is held in its `StopFailure` hook: a client reads it
+/// as failed while it still holds its chat.
+async fn held_as_failed(runtime: &AgentRuntime, hooks: &Hooks, failed: &Turn) {
+    let (entered, _) = hooks.failure_gate.as_ref().unwrap();
+    tokio::time::timeout(Duration::from_secs(10), entered.notified())
+        .await
+        .unwrap();
+    assert_eq!(
+        runtime.turn(failed.id).await.unwrap().status,
+        TurnStatus::Failed
+    );
+}
+
+fn refused_as_busy(result: &CoreResult<Turn>) -> bool {
+    matches!(result, Err(CoreError::Conflict(message)) if message == haarness_core::CHAT_BUSY)
+}
+
+/// A message queued while a turn ran starts before one sent through `/turns`
+/// as that turn ends, which is refused at once rather than overtaking it.
+#[tokio::test]
+async fn reliability_a_turn_sent_as_the_last_ends_does_not_overtake_a_queued_message() {
+    let provider = DeferredGate::default();
+    let hooks = gated_hooks();
+    let runtime = Arc::new(
+        deferred_runtime(
+            provider.clone(),
+            Arc::new(SqliteStore::in_memory().unwrap()),
+        )
+        .with_hooks(hooks.clone()),
+    );
+    let thread = echo_thread(&runtime).await;
+    let failing = runtime
+        .start_turn(thread.id, turn_request("fail original"))
+        .await
+        .unwrap();
+    provider.wait().await;
+    let queued = runtime
+        .queue_input(thread.id, deferred_request("queued earlier"))
+        .await
+        .unwrap();
+    assert!(queued.queued);
+    provider.next();
+    held_as_failed(&runtime, &hooks, &failing).await;
+    let late = tokio::spawn({
+        let runtime = runtime.clone();
+        async move {
+            runtime
+                .start_turn(thread.id, turn_request("sent after it read as failed"))
+                .await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let answered_at_once = late.is_finished();
+    hooks.failure_gate.as_ref().unwrap().1.notify_one();
+    let late = tokio::time::timeout(Duration::from_secs(10), late)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(refused_as_busy(&late), "{late:?}");
+    assert!(answered_at_once, "it has nothing to wait for");
+    provider.wait().await;
+    let next = provider.requests.lock().unwrap().last().unwrap().clone();
+    assert!(next.ends_with("queued earlier"), "{next:?}");
+    // This provider fails it too, its history holding the first message.
+    provider.next();
+    hooks.failure_gate.as_ref().unwrap().1.notify_one();
+    wait_idle(&runtime, thread.id).await;
+    assert!(
+        runtime
+            .input_queue(thread.id)
+            .await
+            .unwrap()
+            .items
+            .is_empty()
+    );
+}
+
+/// Goes on after its turn is stopped until the test lets it go, as a command
+/// that takes a moment to stop does.
+struct SlowToStop {
+    started: tokio::sync::Notify,
+    let_go: tokio::sync::Notify,
+}
+
+#[async_trait]
+impl Tool for SlowToStop {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "slow_to_stop".into(),
+            description: "Fixture".into(),
+            input_schema: serde_json::json!({"type":"object","additionalProperties":false}),
+        }
+    }
+
+    fn side_effectful(&self) -> bool {
+        false
+    }
+
+    async fn execute(&self, _: Value, _: ToolContext) -> CoreResult<ToolOutput> {
+        self.started.notify_one();
+        self.let_go.notified().await;
+        Err(CoreError::Cancelled)
+    }
+}
+
+struct SlowToStopRegistry(Arc<SlowToStop>);
+
+impl ToolRegistry for SlowToStopRegistry {
+    fn get(&self, name: &str) -> Option<Arc<dyn Tool>> {
+        (name == "slow_to_stop").then(|| self.0.clone() as Arc<dyn Tool>)
+    }
+
+    fn list(&self) -> Vec<ToolDefinition> {
+        vec![self.0.definition()]
+    }
+}
+
+/// A turn stopped with steering it had not answered is followed by the turn
+/// that answers it, not by a message sent through `/turns` while the stopped
+/// turn, which reads as interrupted at once, still winds down.
+#[tokio::test]
+async fn reliability_a_turn_sent_as_a_stopped_one_ends_does_not_overtake_its_steering() {
+    let tool = Arc::new(SlowToStop {
+        started: tokio::sync::Notify::new(),
+        let_go: tokio::sync::Notify::new(),
+    });
+    let mut config = RuntimeConfig {
+        approval_mode: haarness_protocol::ApprovalMode::Review,
+        ..RuntimeConfig::default()
+    };
+    config.base_rules.push(haarness_core::PermissionRule {
+        pattern: "slow_to_stop:*".into(),
+        decision: haarness_core::PermissionDecision::Allow,
+    });
+    let runtime = Arc::new(AgentRuntime::with_config(
+        Arc::new(SqliteStore::in_memory().unwrap()),
+        Arc::new(StaticProviderRegistry::new(vec![
+            Arc::new(Capturing::default()) as Arc<dyn ModelProvider>,
+        ])),
+        Arc::new(SlowToStopRegistry(tool.clone())),
+        EventBus::new(128),
+        std::env::temp_dir(),
+        String::new(),
+        config,
+    ));
+    let thread = echo_thread(&runtime).await;
+    let turn = runtime
+        .start_turn(thread.id, turn_request("!tool slow_to_stop {}"))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), tool.started.notified())
+        .await
+        .unwrap();
+    let mut steer = deferred_request("actually explain the plan");
+    steer.delivery = haarness_protocol::InputDelivery::Steer;
+    runtime.queue_input(thread.id, steer).await.unwrap();
+    let stopped = runtime.interrupt_with(turn.id, true).await.unwrap();
+    assert_eq!(stopped.status, TurnStatus::Interrupted);
+    let late = tokio::spawn({
+        let runtime = runtime.clone();
+        async move {
+            runtime
+                .start_turn(thread.id, turn_request("sent after it read as stopped"))
+                .await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    tool.let_go.notify_one();
+    let late = tokio::time::timeout(Duration::from_secs(10), late)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(refused_as_busy(&late), "{late:?}");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !runtime
+            .items(thread.id, None)
+            .await
+            .unwrap()
+            .iter()
+            .any(|item| {
+                matches!(&item.data, ItemData::AssistantMessage { text, .. } if text.contains("stopped your previous work"))
+            })
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("a turn answers the steering");
+    wait_idle(&runtime, thread.id).await;
+}
+
+/// Messages sent together while an ended turn holds on to its chat (here, a
+/// failure hook that does not let go) each have their answer within the one
+/// 10 s wait, not one after the other: the second one's came after 20 s,
+/// past the 15 s a client gives a request.
+#[tokio::test]
+async fn reliability_messages_sent_together_as_a_turn_ends_wait_side_by_side() {
+    let (directory, runtime, _, _) = setup(vec![vec![finish("error")]], RuntimeConfig::default());
+    let hooks = gated_hooks();
+    let runtime = Arc::new(runtime.with_hooks(hooks.clone()));
+    let thread = echo_thread(&runtime).await;
+    let failing = runtime
+        .start_turn(thread.id, turn_request("fail"))
+        .await
+        .unwrap();
+    held_as_failed(&runtime, &hooks, &failing).await;
+    let sent = std::time::Instant::now();
+    let waiting = ["one", "two", "three"].map(|text| {
+        let runtime = runtime.clone();
+        tokio::spawn(async move {
+            let result = runtime.start_turn(thread.id, turn_request(text)).await;
+            (result, sent.elapsed())
+        })
+    });
+    for task in waiting {
+        let (result, took) = task.await.unwrap();
+        assert!(refused_as_busy(&result), "{result:?}");
+        assert!(took < Duration::from_secs(15), "answered after {took:?}");
+    }
+    hooks.failure_gate.as_ref().unwrap().1.notify_one();
+    wait_idle(&runtime, thread.id).await;
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+/// Of the messages that wait for one ended turn, one becomes the next turn
+/// and the rest are refused, though that turn too reads as ended by the time
+/// they look: none was sent after it.
+#[tokio::test]
+async fn reliability_a_waiting_message_does_not_follow_a_turn_that_started_meanwhile() {
+    let (directory, runtime, provider, _) =
+        setup(vec![vec![finish("error")]], RuntimeConfig::default());
+    let hooks = gated_hooks();
+    let runtime = Arc::new(runtime.with_hooks(hooks.clone()));
+    let thread = echo_thread(&runtime).await;
+    let failing = runtime
+        .start_turn(thread.id, turn_request("fail"))
+        .await
+        .unwrap();
+    held_as_failed(&runtime, &hooks, &failing).await;
+    let send = |request: StartTurnRequest| {
+        let runtime = runtime.clone();
+        tokio::spawn(async move { runtime.start_turn(thread.id, request).await })
+    };
+    let first = turn_request("sent first");
+    let repeated = first.clone();
+    let first = send(first);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let repeated = send(repeated);
+    let other = send(turn_request("sent with it"));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    // The next turn fails at once as well, and stays in its own hook.
+    hooks.failure_gate.as_ref().unwrap().1.notify_one();
+    let answer = async |task: tokio::task::JoinHandle<CoreResult<Turn>>| {
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("it does not wait for the turn that started meanwhile")
+            .unwrap()
+    };
+    let next = answer(first).await.unwrap();
+    assert_ne!(next.id, failing.id);
+    held_as_failed(&runtime, &hooks, &next).await;
+    assert_eq!(answer(repeated).await.unwrap().id, next.id);
+    let other = answer(other).await;
+    assert!(refused_as_busy(&other), "{other:?}");
+    hooks.failure_gate.as_ref().unwrap().1.notify_one();
+    wait_idle(&runtime, thread.id).await;
+    assert!(!provider.requests.lock().unwrap().iter().any(|request| {
+        request.messages.iter().any(
+            |message| matches!(message, ProviderMessage::Text { content, .. } if content.contains("sent with it")),
+        )
+    }));
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
 #[tokio::test]
 async fn reliability_background_fallback_notice_survives_extension_and_completed_resume() {
     let directory =

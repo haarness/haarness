@@ -25,7 +25,8 @@ A slow list may hold a first frame only for the server's start wait (at most
 3 s). Each first frame is held to that wait plus 2 s more than a launch with no
 slow provider made just before it: on an idle computer such a launch takes about
 2 s, so the limit is the 7 s it always was, and on a busy one (scripts run side
-by side) starting the TUI and its server takes seconds longer either way.
+by side) starting the TUI and its server takes seconds longer either way. That
+launch has a limit of its own, 10 s, so a change that slows every launch fails.
 """
 
 import json
@@ -109,6 +110,8 @@ servers = []
 START_WAIT = 3
 # How far two launches one after the other may differ on a busy computer.
 SLACK = 2
+# The most a launch with no slow provider may take, even on a busy computer.
+PLAIN_MOST = 10
 
 
 def phase(name, protocol, base_url, echo, extra=(), slow=True):
@@ -155,6 +158,7 @@ def plain_launch(name):
     echo provider only. Its TUI is closed again; its server stops with the others."""
     target, _, took = phase(name, None, None, echo=True, slow=False)
     tmux("kill-session", "-t", target.split(":")[0])
+    assert took < PLAIN_MOST, f"{name}: the first frame took {took:.1f} s with no slow provider"
     return took
 
 
