@@ -241,6 +241,10 @@ pub use handles::keep_standard_handles_from_children;
 pub use handles::stdin_ready_now;
 mod machine;
 pub use machine::hardware_id;
+#[cfg(windows)]
+mod boot;
+#[cfg(windows)]
+pub use boot::last_boot;
 
 pub mod attr {
     pub const NONE: u32 = 0;

@@ -2724,7 +2724,8 @@ fn unanswered_error(error: reqwest::Error) -> anyhow::Error {
 }
 
 /// Whether `url` is on this computer: `localhost` or a loopback address.
-fn loopback(url: &reqwest::Url) -> bool {
+#[must_use]
+pub fn loopback(url: &reqwest::Url) -> bool {
     url.host().is_some_and(|host| match host {
         url::Host::Domain(name) => name == "localhost",
         url::Host::Ipv4(address) => address.is_loopback(),

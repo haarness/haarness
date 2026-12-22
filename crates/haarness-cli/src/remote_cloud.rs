@@ -5322,7 +5322,7 @@ mod tests {
                 ),
                 trace_endpoint: None,
                 system_config_dir: None,
-                started: None,
+                started: haarness_core::process_groups::process_start(std::process::id()),
             };
             crate::write_private_json(&folder.join("runtime.json"), &record).unwrap();
         }

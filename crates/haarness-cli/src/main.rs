@@ -65,7 +65,8 @@ use haarness_workspaces::WorkspaceManager;
 use opentelemetry::trace::TracerProvider as _;
 use opentelemetry_sdk::trace::SdkTracerProvider;
 use rendezvous::{
-    RecordedProcess, RuntimeDiscovery, comparable_workspace, set_private, write_private_json,
+    RecordedProcess, RuntimeDiscovery, Standing, comparable_workspace, set_private,
+    write_private_json,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -6357,6 +6358,7 @@ async fn serve_through(
         paths: paths.clone(),
         workspace: workspace.clone(),
         trust,
+        running: parking_lot::Mutex::default(),
     });
     let front = haarness_server::front::serve(listener, token, access, upstream)?;
     if took_free_port {
@@ -6383,6 +6385,35 @@ struct FrontUpstream {
     workspace: PathBuf,
     expected: PathBuf,
     trust: bool,
+    /// The process (pid and start) last found to be the record's server, and
+    /// when: see [`Self::ended`].
+    running: parking_lot::Mutex<Option<(u32, Option<String>, Instant)>>,
+}
+
+/// How long [`FrontUpstream`] takes a process for the server it was found to
+/// be, while the process runs.
+const FRONT_RECHECK: Duration = Duration::from_secs(30);
+
+impl FrontUpstream {
+    /// Whether the server `record` names has ended. Asked for every request,
+    /// so what its process is (a `ps` on macOS) is read again only once the
+    /// record changes or [`FRONT_RECHECK`] has passed; in between only whether
+    /// it runs, which the kernel says at once.
+    fn ended(&self, record: &RuntimeDiscovery) -> bool {
+        if haarness_core::process_groups::process_ended(record.pid) {
+            return true;
+        }
+        let mut running = self.running.lock();
+        if running.as_ref().is_some_and(|(pid, started, at)| {
+            *pid == record.pid && *started == record.started && at.elapsed() < FRONT_RECHECK
+        }) {
+            return false;
+        }
+        let ended = record.recorded_process(rendezvous::written_at(&self.paths.runtime))
+            == RecordedProcess::Other;
+        *running = (!ended).then(|| (record.pid, record.started.clone(), Instant::now()));
+        ended
+    }
 }
 
 fn front_target(discovery: RuntimeDiscovery) -> haarness_server::remote::WorkspaceTarget {
@@ -6396,12 +6427,14 @@ fn front_target(discovery: RuntimeDiscovery) -> haarness_server::remote::Workspa
 impl haarness_server::front::Upstream for FrontUpstream {
     async fn current(&self) -> Result<haarness_server::remote::WorkspaceTarget> {
         // Read for every request, which costs less than asking the server:
-        // the record follows a server that replaced this one.
+        // the record follows a server that replaced this one. One left by a
+        // server that ended is not followed: its port may be another
+        // program's now, and is not sent the token.
         match read_runtime(&self.paths) {
             Ok(discovery)
                 if discovery.workspace.as_deref().is_some_and(|actual| {
                     comparable_workspace(Path::new(actual)) == self.expected
-                }) =>
+                }) && !self.ended(&discovery) =>
             {
                 Ok(front_target(discovery))
             }
@@ -6512,10 +6545,11 @@ async fn stop_workspace_server_with(
             }
             Err(error) => return Err(error).context("cannot read stale runtime discovery"),
         };
-        let written = fs::metadata(&paths.runtime)
-            .and_then(|metadata| metadata.modified())
-            .ok();
-        if let Some(live) = inspect_discovered_server(discovery.clone(), workspace).await? {
+        let written = rendezvous::written_at(&paths.runtime);
+        // One that ended is not asked: see `inspect_workspace_server`.
+        if identify(&discovery, written) != RecordedProcess::Other
+            && let Some(live) = inspect_discovered_server(discovery.clone(), workspace).await?
+        {
             return stop_answering_server(paths, workspace, &live.discovery).await;
         }
         if discovery.workspace.as_deref().is_some_and(|actual| {
@@ -14742,10 +14776,27 @@ fn same_server(left: &str, right: &str) -> bool {
 /// The token a private local discovery record keeps for the server at
 /// `server`: the record of `paths`, or the record of any project's server
 /// under the same cache. An attach registers no project (`--workspace` may
-/// be any folder), so the address alone says whose server it is. A record
-/// whose server has ended is passed over: its token opens nothing, and its
-/// port may since belong to another program.
+/// be any folder), so the address alone says whose server it is, and only a
+/// loopback one does: a request to any other, `0.0.0.0` included, can leave
+/// this computer (through a proxy, or to another machine that has the address
+/// by now), so the person gives the token or password for it.
 fn recorded_server_token(paths: &Paths, server: &str) -> Option<String> {
+    recorded_server_token_with(paths, server, RuntimeDiscovery::standing)
+}
+
+/// [`recorded_server_token`], telling how sure it is that a record's server
+/// still runs with `standing`. A record whose server has ended is passed over:
+/// its token opens nothing, and its port may since belong to another program.
+/// Several may still name the address where that cannot be told (each `serve`
+/// takes port 4096 when it is free): the surest one is taken, then the newest.
+fn recorded_server_token_with(
+    paths: &Paths,
+    server: &str,
+    standing: impl Fn(&RuntimeDiscovery, Option<std::time::SystemTime>) -> Option<Standing>,
+) -> Option<String> {
+    if !url::Url::parse(server).is_ok_and(|url| haarness_tui::api::loopback(&url)) {
+        return None;
+    }
     let projects = fs::read_dir(paths.cache.join("workspaces"))
         .into_iter()
         .flatten()
@@ -14753,37 +14804,38 @@ fn recorded_server_token(paths: &Paths, server: &str) -> Option<String> {
         .map(|entry| entry.path().join("runtime.json"));
     std::iter::once(paths.runtime.clone())
         .chain(projects)
-        .find_map(|file| {
+        .filter_map(|file| {
             let runtime = rendezvous::read_runtime_file(&file).ok()?;
-            let written = fs::metadata(&file)
-                .and_then(|metadata| metadata.modified())
-                .ok();
-            (same_server(&runtime.url, server)
-                && !runtime.token.trim().is_empty()
-                && runtime.recorded_process(written) != RecordedProcess::Other)
-                .then_some(runtime.token)
+            if !same_server(&runtime.url, server) || runtime.token.trim().is_empty() {
+                return None;
+            }
+            let written = rendezvous::written_at(&file);
+            Some((standing(&runtime, written)?, written, runtime.token))
         })
+        .max_by_key(|(standing, written, _)| (*standing, *written))
+        .map(|(_, _, token)| token)
 }
 
 /// Resolve explicit attach credentials without assuming the server workspace
 /// exists on this client. A matching private local rendezvous record is only a
-/// credential convenience; authenticated `/v1/info` is authoritative.
+/// credential convenience, read when neither a password nor a token is given;
+/// authenticated `/v1/info` is authoritative.
 async fn attached_endpoint(
     paths: &Paths,
     server: &str,
     token: Option<String>,
     authentication: PasswordArgs,
 ) -> Result<(String, haarness_tui::api::ServerAuth)> {
-    let token = token
-        .filter(|token| !token.trim().is_empty())
-        .or_else(|| recorded_server_token(paths, server))
-        .unwrap_or_default();
     let auth = if let Some(password) = authentication.password.filter(|value| !value.is_empty()) {
         haarness_tui::api::ServerAuth::basic(
             authentication.username.as_deref().unwrap_or("haarness"),
             &password,
         )?
     } else {
+        let token = token
+            .filter(|token| !token.trim().is_empty())
+            .or_else(|| recorded_server_token(paths, server))
+            .unwrap_or_default();
         haarness_tui::api::ServerAuth::bearer(&token)
     };
     let client = haarness_tui::api::ApiClient::with_auth(server, auth.clone())?;
@@ -14808,13 +14860,16 @@ fn runtime_endpoint_resolver(
     let runtime = paths.runtime.clone();
     let expected_workspace = comparable_workspace(workspace);
     Arc::new(move || {
-        let discovery =
-            serde_json::from_slice::<RuntimeDiscovery>(&fs::read(&runtime).ok()?).ok()?;
+        let discovery = rendezvous::read_runtime_file(&runtime).ok()?;
         if discovery
             .workspace
             .as_deref()
             .is_some_and(|actual| comparable_workspace(Path::new(actual)) != expected_workspace)
         {
+            return None;
+        }
+        // One that ended is not asked: see `inspect_workspace_server`.
+        if discovery.recorded_process(rendezvous::written_at(&runtime)) == RecordedProcess::Other {
             return None;
         }
         Some(haarness_tui::api::EndpointCredentials::new(
@@ -14925,10 +14980,19 @@ async fn inspect_workspace_server(
             return Ok(None);
         }
     };
+    // The port of a server that has ended may be another program's now, which
+    // must not be sent the token: one given with `serve --token` stays the
+    // same when the server starts again. No server runs, as with no record.
+    if discovery.recorded_process(rendezvous::written_at(&paths.runtime)) == RecordedProcess::Other
+    {
+        tracing::debug!(pid = discovery.pid, "the recorded server has ended");
+        return Ok(None);
+    }
     inspect_discovered_server(discovery, expected_workspace).await
 }
 
-/// [`inspect_workspace_server`] for a record already read.
+/// [`inspect_workspace_server`] for a record already read, whose server has
+/// not ended as far as this system can tell.
 async fn inspect_discovered_server(
     discovery: RuntimeDiscovery,
     expected_workspace: &Path,
@@ -18438,6 +18502,219 @@ request_timeout = 0
         fs::remove_dir_all(&root).unwrap();
     }
 
+    /// The record a server on `url` leaves, with this test's process as the
+    /// server.
+    #[cfg(unix)]
+    fn live_record(url: &str, token: &str) -> RuntimeDiscovery {
+        RuntimeDiscovery {
+            url: url.into(),
+            token: token.into(),
+            pid: std::process::id(),
+            workspace: None,
+            executable_fingerprint: None,
+            release_build: None,
+            access_fingerprint: None,
+            trace_endpoint: None,
+            system_config_dir: None,
+            started: haarness_core::process_groups::process_start(std::process::id()),
+        }
+    }
+
+    /// Keeps `record` as project `project`'s, written `age` ago.
+    #[cfg(unix)]
+    fn keep_record(paths: &Paths, project: &str, record: &RuntimeDiscovery, age: Duration) {
+        let folder = paths.cache.join("workspaces").join(project);
+        fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("runtime.json");
+        super::write_private_json(&file, record).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - age)
+            .unwrap();
+    }
+
+    /// A record's token goes to a loopback address only, however alive its
+    /// server is: a network address (`0.0.0.0`, as a server listening on
+    /// every address records it, included) may go through a proxy or be
+    /// another machine's by now.
+    #[cfg(unix)]
+    #[test]
+    fn an_attach_takes_a_records_token_for_a_loopback_address_only() {
+        let root =
+            std::env::temp_dir().join(format!("haarness-attach-local-{}", uuid::Uuid::now_v7()));
+        let paths = Paths::new(Some(&root)).unwrap();
+        for (index, (url, taken)) in [
+            ("http://127.0.0.1:4600", true),
+            ("http://127.0.0.2:4601", true),
+            ("http://[::1]:4602", true),
+            ("http://localhost:4603", true),
+            ("http://0.0.0.0:4604", false),
+            ("http://[::]:4605", false),
+            ("http://192.168.1.20:4606", false),
+            ("http://10.0.0.5:4607", false),
+            ("http://172.16.0.9:4608", false),
+            ("http://127.0.0.1.example:4609", false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            keep_record(
+                &paths,
+                &format!("p{index}"),
+                &live_record(url, "token"),
+                Duration::ZERO,
+            );
+            assert_eq!(
+                super::recorded_server_token(&paths, url).is_some(),
+                taken,
+                "{url}"
+            );
+        }
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A record from 0.1.23 or older names no start time. When a Haarness
+    /// process that started after it was written has its pid, its server has
+    /// most likely ended and its port may be another program's: the token
+    /// stays here.
+    #[cfg(unix)]
+    #[test]
+    fn an_attach_passes_over_an_old_record_whose_pid_a_later_haarness_has() {
+        let root =
+            std::env::temp_dir().join(format!("haarness-attach-legacy-{}", uuid::Uuid::now_v7()));
+        let paths = Paths::new(Some(&root)).unwrap();
+        let url = "http://127.0.0.1:4096";
+        let this = std::env::current_exe().unwrap();
+        let record = RuntimeDiscovery {
+            executable_fingerprint: Some(format!("{}:1:2:3:4", this.display())),
+            started: None,
+            ..live_record(url, "from an older server")
+        };
+        keep_record(
+            &paths,
+            "a",
+            &record,
+            Duration::from_secs(365 * 24 * 60 * 60),
+        );
+        assert_eq!(super::recorded_server_token(&paths, url), None);
+        // Written since that process started, it is that process's.
+        keep_record(&paths, "a", &record, Duration::ZERO);
+        assert!(super::recorded_server_token(&paths, url).is_some());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Several records can name one address where nothing says which server
+    /// still runs (Windows): the newest is taken, not the first read, unless
+    /// one is known to be the server's.
+    #[cfg(unix)]
+    #[test]
+    fn an_attach_takes_the_surest_then_the_newest_record_with_its_address() {
+        let root =
+            std::env::temp_dir().join(format!("haarness-attach-newest-{}", uuid::Uuid::now_v7()));
+        let paths = Paths::new(Some(&root)).unwrap();
+        let url = "http://127.0.0.1:4096";
+        for (project, token, age) in [
+            ("a", "possible, oldest", 300),
+            ("b", "ended", 0),
+            ("c", "possible, newest", 100),
+            ("d", "possible", 200),
+            ("e", "confirmed", 250),
+        ] {
+            keep_record(
+                &paths,
+                project,
+                &live_record(url, token),
+                Duration::from_secs(age),
+            );
+        }
+        let token = |confirms: bool| {
+            super::recorded_server_token_with(&paths, url, |record, _| {
+                match record.token.as_str() {
+                    "ended" => None,
+                    "confirmed" => confirms.then_some(super::Standing::Confirmed),
+                    _ => Some(super::Standing::Possible),
+                }
+            })
+        };
+        assert_eq!(token(true).as_deref(), Some("confirmed"));
+        assert_eq!(token(false).as_deref(), Some("possible, newest"));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Nothing the local clients do (the launch Desktop, the terminal UI and
+    /// `haarness run` make, an open TUI finding its server again, `serve` over
+    /// a running server, `serve --stop`) sends the token of a server that has
+    /// ended to its port, which another program may have by now.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_token_of_a_server_that_ended_is_not_sent_to_its_port() {
+        let root =
+            std::env::temp_dir().join(format!("haarness-ended-server-{}", uuid::Uuid::now_v7()));
+        let workspace = root.join("workspace");
+        fs::create_dir_all(&workspace).unwrap();
+        let paths = Paths::new(Some(&root.join("state"))).unwrap();
+        // The program that has the port now.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let program = tokio::spawn({
+            let asked = asked.clone();
+            async move {
+                while listener.accept().await.is_ok() {
+                    asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+        });
+        let front = super::FrontUpstream {
+            paths: paths.clone(),
+            workspace: workspace.clone(),
+            expected: super::comparable_workspace(&workspace),
+            trust: false,
+            running: parking_lot::Mutex::default(),
+        };
+        let resolve = super::runtime_endpoint_resolver(&paths, &workspace);
+        let running = RuntimeDiscovery {
+            workspace: Some(workspace.display().to_string()),
+            ..live_record(&url, "kept across restarts")
+        };
+        write_runtime(&paths, &running).unwrap();
+        assert!(!front.ended(&running));
+        assert!(resolve().is_some());
+
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        child.wait().unwrap();
+        for ended in [
+            // No process has its pid any more, or another program does.
+            RuntimeDiscovery {
+                pid: child.id(),
+                ..running.clone()
+            },
+            RuntimeDiscovery {
+                started: Some("Sun Jun  3 08:15:00 2012".into()),
+                ..running.clone()
+            },
+        ] {
+            write_runtime(&paths, &ended).unwrap();
+            assert!(front.ended(&ended));
+            assert!(resolve().is_none());
+            assert!(
+                super::inspect_workspace_server(&paths, &workspace)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            super::stop_workspace_server(&paths, &workspace)
+                .await
+                .unwrap();
+            assert!(!paths.runtime.exists(), "the record it left is removed");
+        }
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 0);
+        program.abort();
+        fs::remove_dir_all(&root).unwrap();
+    }
+
     #[test]
     fn attach_is_first_class_for_tui_and_headless_runs() {
         let attach = Cli::try_parse_from([
@@ -18726,17 +19003,18 @@ request_timeout = 0
         info.workspace = Some(workspace.display().to_string());
         info.project_trusted = Some(trusted);
         let (fake, address) = FakeServer::start(info, paths.runtime.clone()).await;
+        // The test's process stands in for the server's, which still runs.
         let discovery = RuntimeDiscovery {
             url: format!("http://{address}"),
             token: "test-token".into(),
-            pid: 4242,
+            pid: std::process::id(),
             workspace: Some(workspace.display().to_string()),
             executable_fingerprint: Some("other-build".into()),
             release_build: None,
             access_fingerprint: None,
             trace_endpoint: None,
             system_config_dir: None,
-            started: None,
+            started: haarness_core::process_groups::process_start(std::process::id()),
         };
         write_runtime(&paths, &discovery).unwrap();
         (paths, workspace, fake, discovery)
@@ -19012,14 +19290,14 @@ request_timeout = 0
                     &RuntimeDiscovery {
                         url: format!("http://{address}"),
                         token: "test-token".into(),
-                        pid: 4242,
+                        pid: std::process::id(),
                         workspace: Some(workspace.display().to_string()),
                         executable_fingerprint: None,
                         release_build: None,
                         access_fingerprint: None,
                         trace_endpoint: None,
                         system_config_dir: None,
-                        started: Some("its own start".into()),
+                        started: haarness_core::process_groups::process_start(std::process::id()),
                     },
                 )
                 .unwrap();
@@ -19058,8 +19336,8 @@ request_timeout = 0
             std::env::temp_dir().join(format!("haarness-stop-new-record-{}", uuid::Uuid::now_v7()));
         let mut bystander = Bystander::start();
         let pid = bystander.0.id();
-        let (paths, workspace, _lease) =
-            unanswered_record(&root, pid, Some("Sun Jun  3 08:15:00 2012".into()), None);
+        let started = haarness_core::process_groups::process_start(pid);
+        let (paths, workspace, _lease) = unanswered_record(&root, pid, started, None);
         // An address that takes connections and never answers them.
         let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let mut old = super::read_runtime(&paths).unwrap();
@@ -19071,10 +19349,8 @@ request_timeout = 0
         ]);
         info.workspace = Some(workspace.display().to_string());
         let (fake, address) = FakeServer::start(info, paths.runtime.clone()).await;
-        // The new record names a process that is what it says it is.
         let new = RuntimeDiscovery {
             url: format!("http://{address}"),
-            started: haarness_core::process_groups::process_start(pid),
             ..old
         };
         let starting = {
@@ -19121,7 +19397,8 @@ request_timeout = 0
         let asked = std::cell::Cell::new(0);
         let identify = |_: &RuntimeDiscovery, _: Option<std::time::SystemTime>| {
             asked.set(asked.get() + 1);
-            if asked.get() == 1 {
+            // Before its address is asked, and before SIGTERM.
+            if asked.get() <= 2 {
                 super::RecordedProcess::Server
             } else {
                 super::RecordedProcess::Unknown
@@ -19148,7 +19425,7 @@ request_timeout = 0
         );
         assert!(error.contains(&format!("`kill {pid}`")), "{error}");
         assert!(paths.runtime.exists());
-        assert_eq!(asked.get(), 2);
+        assert_eq!(asked.get(), 3);
         drop(bystander);
         fs::remove_dir_all(root).unwrap();
     }
@@ -19341,7 +19618,9 @@ request_timeout = 0
             // pid and the command.
             let local = error.to_string();
             assert!(
-                local.contains(says) && local.contains("4242") && local.contains("serve --stop"),
+                local.contains(says)
+                    && local.contains(&std::process::id().to_string())
+                    && local.contains("serve --stop"),
                 "{local}"
             );
             assert!(paths.runtime.exists(), "a busy server is never replaced");
