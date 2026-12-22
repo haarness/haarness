@@ -366,9 +366,15 @@ fn serve_stop_signals_only_the_server_its_record_names() {
     let closed = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port");
     let unanswered = format!("http://{}", closed.local_addr().expect("free port"));
     drop(closed);
+    // Swapped in whole, as a server records itself: a write in place shows
+    // `serve --stop` an empty file for an instant.
+    let replace = |file: &std::path::Path, record: &[u8]| {
+        let fresh = file.with_extension("test");
+        std::fs::write(&fresh, record).expect("write the record");
+        std::fs::rename(&fresh, file).expect("replace runtime.json");
+    };
     let rewrite = |file: &std::path::Path, record: &serde_json::Value| {
-        std::fs::write(file, serde_json::to_vec(record).expect("record JSON"))
-            .expect("rewrite runtime.json");
+        replace(file, &serde_json::to_vec(record).expect("record JSON"));
     };
 
     let (mut file, mut server, mut record) = start_server();
@@ -411,7 +417,7 @@ fn serve_stop_signals_only_the_server_its_record_names() {
             .expect("haarness serve --stop");
         std::thread::sleep(std::time::Duration::from_millis(1500));
         // The starting server records itself.
-        std::fs::write(&file, &record).expect("write the server's record");
+        replace(&file, &record);
         let output = stopping.wait_with_output().expect("serve --stop output");
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(
