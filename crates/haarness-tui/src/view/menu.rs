@@ -1321,9 +1321,20 @@ fn billing_preface(
 }
 
 /// The welcome line above the first-run provider picker: why the screen is
-/// there, short enough to leave the list most of an 80x24 terminal.
-const WELCOME: &str =
-    "Haarness needs an AI model. Sign in with a subscription you have, or paste an API key.";
+/// there, short enough to leave the list most of an 80x24 terminal. Free
+/// credits are named only for the official Haarness Cloud; another Cloud
+/// service may give new accounts none.
+fn welcome() -> &'static str {
+    static OFFICIAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *OFFICIAL.get_or_init(|| {
+        haarness_account::Config::from_env().is_ok_and(|config| config.official())
+    }) {
+        "Haarness needs an AI model. New Haarness Cloud accounts come with free credits. Or use a \
+         subscription or API key you have."
+    } else {
+        "Haarness needs an AI model. Sign in with a subscription you have, or paste an API key."
+    }
+}
 
 fn preface_rows(app: &App, width: usize, cap: usize) -> Vec<Line> {
     let lines: Vec<String> = match app.overlay {
@@ -1346,7 +1357,7 @@ fn preface_rows(app: &App, width: usize, cap: usize) -> Vec<Line> {
         Overlay::Options {
             kind: crate::state::OptionsKind::ConnectProvider,
             ..
-        } if !app.any_provider_connected() => vec![app.language.text(WELCOME).to_owned()],
+        } if !app.any_provider_connected() => vec![app.language.text(welcome()).to_owned()],
         Overlay::Options {
             kind: crate::state::OptionsKind::Billing,
             ..
@@ -1376,7 +1387,7 @@ fn preface_rows(app: &App, width: usize, cap: usize) -> Vec<Line> {
         // details page when there is more. The welcome sentence is the one
         // line that is read whole, so it may take a narrow card's third row.
         item_rows.truncate(
-            if item.plain.as_deref() == Some(app.language.text(WELCOME)) {
+            if item.plain.as_deref() == Some(app.language.text(welcome())) {
                 3
             } else {
                 2

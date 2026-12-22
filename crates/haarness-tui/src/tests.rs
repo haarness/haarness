@@ -22946,6 +22946,98 @@ fn connect_fixture() -> App {
     )
 }
 
+/// Signing in to Haarness Cloud from the first-run welcome is the whole setup: the chat takes the Cloud's first
+/// model and the next prompt goes out, with no model picker in between. Any other connection, and Haarness Cloud
+/// connected later on purpose, still opens the picker.
+#[tokio::test]
+async fn haarness_cloud_signed_in_at_first_run_goes_straight_to_the_chat() {
+    let provider = |id: &str, name: &str, authenticated: bool| ProviderInfo {
+        id: id.into(),
+        name: name.into(),
+        authenticated,
+        // Listed first, not first by name: the catalog's own order decides.
+        models: ["recommended-model", "another-model"]
+            .into_iter()
+            .map(|model| haarness_protocol::ModelInfo {
+                id: model.into(),
+                display_name: model.into(),
+                reasoning: false,
+                reasoning_efforts: vec![],
+                images: false,
+                video: false,
+                tools: true,
+                context_window: None,
+                max_output_tokens: None,
+                pricing: None,
+            })
+            .collect(),
+    };
+    for (connected, onboarding, picker) in [
+        ("haarness", true, false),
+        ("openai", true, true),
+        ("haarness", false, true),
+    ] {
+        let thread = fixture_thread();
+        let mut app = App::new(
+            thread.clone(),
+            vec![thread.clone()],
+            vec![],
+            vec![
+                provider("haarness", "Haarness Cloud", false),
+                provider("openai", "OpenAI", false),
+            ],
+            vec![],
+        );
+        app.connect.onboarding = onboarding;
+        let catalog = vec![
+            provider("haarness", "Haarness Cloud", connected == "haarness"),
+            provider("openai", "OpenAI", connected == "openai"),
+        ];
+        let mut updated = thread.clone();
+        updated.provider = connected.into();
+        updated.model = "recommended-model".into();
+        let (address, server) = side_chat_server(vec![
+            Some(serde_json::to_string(&catalog).unwrap()),
+            Some(serde_json::to_string(&updated).unwrap()),
+        ])
+        .await;
+        let client =
+            crate::api::ApiClient::new(&format!("http://{address}"), "test-token").unwrap();
+        app.finish_connect(connected, &client).await.unwrap();
+        let requests = server.await.unwrap();
+        assert!(
+            requests[0].starts_with("POST /v1/providers/refresh"),
+            "{requests:?}"
+        );
+        assert!(
+            requests[1].contains("\"model\":\"recommended-model\""),
+            "{requests:?}"
+        );
+        assert_eq!(
+            (app.thread.provider.as_str(), app.thread.model.as_str()),
+            (connected, "recommended-model")
+        );
+        assert!(!app.connect.onboarding);
+        if picker {
+            assert!(
+                matches!(app.overlay, crate::state::Overlay::Models),
+                "{connected} onboarding={onboarding}"
+            );
+            assert!(
+                app.notice.ends_with("connected · pick a model"),
+                "{}",
+                app.notice
+            );
+        } else {
+            assert!(matches!(app.overlay, crate::state::Overlay::None));
+            assert_eq!(
+                app.notice,
+                "Haarness Cloud connected · /models to change the model"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn connect_picker_lists_providers_and_falls_back_to_a_key_prompt_offline() {
     let mut app = connect_fixture();
@@ -26458,7 +26550,17 @@ fn a_new_cloud_account_is_told_how_to_start_before_its_first_prompt() {
         panic!("billing options");
     };
     assert_eq!(entries[0].label, "Start free trial");
-    assert_eq!(entries[0].value, "open");
+    // It opens the web's trial entry, not Billing, where the button is below
+    // the fold.
+    assert_eq!(entries[0].value, "trial");
+    assert_eq!(
+        crate::commands::trial_url("https://haarness.ai/app/billing"),
+        "https://haarness.ai/app?trial=start"
+    );
+    assert_eq!(
+        crate::commands::trial_url("https://haarness.ai/app/billing?accountId=a"),
+        "https://haarness.ai/app?trial=start&accountId=a"
+    );
     app.close_overlay();
     app.billing = billing(serde_json::json!({"trialAvailable": false}));
     app.open_billing();

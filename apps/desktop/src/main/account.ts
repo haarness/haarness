@@ -4,6 +4,8 @@ import { Haarness, type ServerAuth } from "@haarness/sdk";
 import { executable, environment, invoke, connections } from "./runtime";
 import type { Connection } from "../shared";
 import type { BillingState } from "../billing";
+import { loginEvent } from "./login-output";
+import { signInSlot } from "./sign-in-slot";
 
 let billingProcess: ChildProcess | undefined;
 let billingTimer: ReturnType<typeof setTimeout> | undefined;
@@ -61,7 +63,7 @@ export function startBillingWatch(publish: (state: BillingState) => void) {
   void start();
 }
 
-let login: ChildProcess | undefined;
+const login = signInSlot<ChildProcess>();
 export async function accountRequest(input: {
   action: string;
   [key: string]: unknown;
@@ -70,15 +72,15 @@ export async function accountRequest(input: {
     .value as any;
 }
 export function cancelAccountLogin() {
-  login?.kill();
-  login = undefined;
+  login.cancel();
 }
 export async function accountLogin(
   device: boolean,
   progress: (value: unknown) => void,
 ) {
-  if (login) throw new Error("Sign-in is already open in your browser.");
+  const turn = login.begin();
   const binary = await executable();
+  if (!login.live(turn)) throw new Error("Sign-in cancelled. You can try again.");
   return new Promise<void>((resolve, reject) => {
     const child = spawn(
       binary,
@@ -90,7 +92,7 @@ export async function accountLogin(
         windowsHide: true,
       },
     );
-    login = child;
+    login.hold(child);
     let buffer = "",
       error = "";
     const timer = setTimeout(() => child.kill(), 16 * 60_000);
@@ -108,20 +110,17 @@ export async function accountLogin(
         const line = buffer.slice(0, end);
         buffer = buffer.slice(end + 1);
         try {
-          const value = JSON.parse(line);
-          if (value.type === "login") {
-            const url = new URL(value.url);
-            if (
-              url.protocol !== "https:" &&
-              !(
-                url.protocol === "http:" &&
-                ["127.0.0.1", "localhost", "[::1]"].includes(url.hostname)
-              )
-            )
-              throw new Error("Invalid sign-in address");
-            progress({ url: url.href, code: value.code });
+          const event = loginEvent(line);
+          if (event?.type === "login") {
+            progress({ url: event.url, code: event.code });
             if (!process.env.HAARNESS_DESKTOP_TEST)
-              void shell.openExternal(url.href);
+              void shell.openExternal(event.url);
+          } else if (event?.type === "complete") {
+            // Signed in. The command may still spend a few seconds on the
+            // usage report that links this install; nothing waits for it, and
+            // a new sign-in may start meanwhile.
+            login.release(child);
+            resolve();
           }
         } catch {
           error = "Could not start sign-in";
@@ -132,7 +131,7 @@ export async function accountLogin(
     child.once("error", reject);
     child.once("close", (code) => {
       clearTimeout(timer);
-      if (login === child) login = undefined;
+      login.release(child);
       if (code === 0) resolve();
       else reject(new Error(error || "Sign-in cancelled. You can try again."));
     });

@@ -131,6 +131,7 @@ import { ChangePreview, ToolActivity } from "./ToolActivity";
 import { SpelledOut } from "./SpelledOut";
 import { shortenSpelled, spelledOutText } from "./display-text";
 import { Mark } from "./brand";
+import { forgetAfterSettled } from "./send-after-connect";
 import { ChatLoading } from "./ChatLoading";
 import { matchesShortcut, shortcutLabel, shortcutText } from "./search";
 import {
@@ -467,6 +468,30 @@ export function Session() {
     // First run: nothing can answer a prompt yet, so connecting a provider is
     // the welcome screen. An open settings editor is left alone.
     if (!state.settings && !state.connect) app.openConnect({ onboarding: true });
+  });
+  // A message sent before anything could answer it opened the welcome (send
+  // below). When the welcome closes with a model to answer, the message goes,
+  // if it is still the one in the box of the same chat; closed without one,
+  // it stays unsent where it was. The model can follow the close by a moment
+  // (the newest model list, then the automatic choice), so a closed welcome
+  // waits for that list and then a few seconds more.
+  const [sendAfterConnect, setSendAfterConnect] = createSignal<{
+    owner: string;
+    text: string;
+    delivery?: T.InputDelivery;
+  }>();
+  createEffect(() => {
+    const pending = sendAfterConnect();
+    if (!pending || state.connect || state.catalogLoading) return;
+    if (!selectedModel()) {
+      onCleanup(forgetAfterSettled(app.catalogsIn, () => setSendAfterConnect(undefined)));
+      return;
+    }
+    setSendAfterConnect(undefined);
+    untrack(() => {
+      if (owner() !== pending.owner || draft().trim() !== pending.text) return;
+      void send(pending.delivery);
+    });
   });
   // A model a local runtime offers is picked without a welcome, so the first
   // chats say once where replies come from and how to add a stronger model.
@@ -2160,7 +2185,10 @@ export function Session() {
       return send(delivery);
     }
     if (!selectedModel()) {
+      // Nothing can answer yet: the welcome connects a provider, and this
+      // message goes once it has, without a second press.
       app.openConnect({ onboarding: true });
+      setSendAfterConnect({ owner: owner(), text: draft().trim(), delivery });
       return;
     }
     // The local-model hint has been read once a first message goes to it.

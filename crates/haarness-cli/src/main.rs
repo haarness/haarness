@@ -1832,7 +1832,9 @@ async fn cli_main() -> Result<()> {
     let background_child = is_background_child(cli.command.as_ref());
     let live_agent = for_agent && targets_live_registry(&base_paths, background_child);
     match &cli.command {
-        Some(Command::Login(args)) => return account::login(args).await,
+        Some(Command::Login(args)) => {
+            return account::login(args, (&base_paths.data, base_paths.config_dir())).await;
+        }
         Some(Command::Logout) => {
             if live_agent {
                 anyhow::bail!(
@@ -1844,7 +1846,9 @@ async fn cli_main() -> Result<()> {
         Some(Command::Account(args)) => {
             return account::account(args, &base_paths).await;
         }
-        Some(Command::Cloud(args)) => return account::cloud(args).await,
+        Some(Command::Cloud(args)) => {
+            return account::cloud(args, (&base_paths.data, base_paths.config_dir())).await;
+        }
         Some(Command::Profile(args)) => {
             return profile::run(&base_paths, &cli.workspace, args).await;
         }
@@ -10999,11 +11003,14 @@ async fn auth_command(
         AuthCommand::Login { provider, method } => {
             let provider = provider.trim_end_matches('/').to_ascii_lowercase();
             if haarness_protocol::provider_storage_id(&provider) == "haarness" {
-                return account::login(&account::LoginArgs {
-                    device: method == Some(AuthLoginMethod::Headless),
-                    no_browser: false,
-                    json: false,
-                })
+                return account::login(
+                    &account::LoginArgs {
+                        device: method == Some(AuthLoginMethod::Headless),
+                        no_browser: false,
+                        json: false,
+                    },
+                    (&paths.data, paths.config_dir()),
+                )
                 .await;
             }
             // Stored under the provider's own id, as `auth set` stores it.

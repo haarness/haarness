@@ -229,8 +229,9 @@ edge of the screen offers Pause and Stop. See [Computer use](docs/COMPUTER-USE.m
 
 ## Usage statistics
 
-Usage statistics are on by default. About every six hours, a running Haarness server sends Haarness
-Cloud a summary of each of the last seven days: counts of chats and turns (completed, failed,
+Usage statistics are on by default. A running Haarness server sends Haarness Cloud its first report
+once there is activity, then about every six hours, and one more right after you sign in to Haarness
+Cloud. A report sums up each of the last seven days: counts of chats and turns (completed, failed,
 interrupted, run by subagents or by schedules), tokens and estimated cost overall and per model, tool
 calls and errors per built-in tool, and files changed with lines added and removed. Only providers,
 models and tools that Haarness ships are named; anything else is counted as `custom`, `other`, `local`

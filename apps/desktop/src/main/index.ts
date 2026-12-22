@@ -960,7 +960,7 @@ function installHandlers() {
     return data().values[key] ?? null;
   });
   handle("account", async (win, raw: unknown) => {
-    const input = z.object({ action: z.enum(["status", "login", "cancel", "logout", "select", "routers", "select-router", "agents", "workspaces", "workspace", "create-workspace", "workspace-start", "workspace-stop", "billing", "billing-state", "usage", "web", "remote-hosts", "remote-access"]), id: z.string().uuid().optional(), name: z.string().max(200).optional(), configuration: z.record(z.string(), z.unknown()).optional(), page: z.enum(["billing", "topup", "usage", "agents", "workspaces", "workspace-settings"]).optional(), device: z.boolean().optional(), change: z.enum(["on", "off"]).optional(), check: z.boolean().optional() }).strict().parse(raw);
+    const input = z.object({ action: z.enum(["status", "login", "cancel", "logout", "select", "routers", "select-router", "agents", "workspaces", "workspace", "create-workspace", "workspace-start", "workspace-stop", "billing", "billing-state", "usage", "web", "remote-hosts", "remote-access"]), id: z.string().uuid().optional(), name: z.string().max(200).optional(), configuration: z.record(z.string(), z.unknown()).optional(), page: z.enum(["billing", "trial", "topup", "usage", "agents", "workspaces", "workspace-settings"]).optional(), device: z.boolean().optional(), change: z.enum(["on", "off"]).optional(), check: z.boolean().optional() }).strict().parse(raw);
     if (input.action === "billing-state") return billingState();
     if (input.action === "remote-access") return remoteAccess(input.change, input.check);
     if (input.action === "cancel") { cancelAccountLogin(); return null; }
@@ -2651,6 +2651,8 @@ else {
     uiSession?.dispose();
   });
   app.on("before-quit", () => {
+    // A sign-in still waiting for the browser ends with the app.
+    cancelAccountLogin();
     stopBillingWatch();
     notifications.dispose();
     voice.stop();

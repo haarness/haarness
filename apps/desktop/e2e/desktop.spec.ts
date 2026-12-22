@@ -3877,6 +3877,19 @@ test("connected models refresh live, preserve metadata, and guide provider setup
       .getByRole("button", { name: "Send message", exact: true })
       .click();
     await expect(welcome).toBeVisible();
+    // Closed without connecting: the message stays unsent, in the box.
+    await welcome
+      .getByRole("button", { name: "Close dialog", exact: true })
+      .click();
+    await expect(welcome).toHaveCount(0);
+    await expect(
+      page.getByRole("textbox", { name: "Message", exact: true }),
+    ).toHaveValue("Keep this draft while connecting");
+    expect(requests).toEqual([]);
+    await page
+      .getByRole("button", { name: "Send message", exact: true })
+      .click();
+    await expect(welcome).toBeVisible();
     await welcome
       .getByRole("searchbox", { name: "Search providers", exact: true })
       .fill("live catalog");
@@ -3903,14 +3916,23 @@ test("connected models refresh live, preserve metadata, and guide provider setup
     expect(await page.locator("body").innerText()).not.toContain(
       "local-test-credential",
     );
+    // Connected from the welcome a send opened: that message goes now, without
+    // a second press, on the model the connection brought.
+    await expect(page.locator(".transcript")).toContainText(
+      "Keep this draft while connecting",
+    );
+    await expect(page.locator(".transcript")).toContainText("live-model-proof");
+    // Sent once (the chat's title asks the same model too).
+    await expect(page.locator(".transcript .message.user")).toHaveCount(1);
+    expect([...new Set(requests)]).toEqual(["gpt-6-astra"]);
+    await expect(
+      page.getByRole("textbox", { name: "Message", exact: true }),
+    ).toHaveValue("");
     await expect(model).toHaveAttribute(
       "data-value",
       "live-catalog/gpt-6-astra",
     );
     await expect(model).toHaveText("GPT-6 Astra");
-    await expect(
-      page.getByRole("textbox", { name: "Message", exact: true }),
-    ).toHaveValue("Keep this draft while connecting");
     await model.click();
     await expect(
       page

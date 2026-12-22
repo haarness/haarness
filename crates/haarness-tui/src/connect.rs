@@ -755,7 +755,9 @@ impl App {
     }
 
     /// A credential is in place: refresh the catalog, celebrate, and move on
-    /// to choosing a model.
+    /// to choosing a model. Haarness Cloud signed in at first run goes straight
+    /// to the chat instead, on the Cloud's own first model: the sign-in was the
+    /// whole setup, and `/models` changes the model.
     pub(crate) async fn finish_connect(
         &mut self,
         provider: &str,
@@ -796,11 +798,16 @@ impl App {
         }
         // A session without a working model gets the provider's first one so
         // the next prompt just works; the picker still opens for a better one.
-        if !session_connected || self.connect.onboarding {
+        let onboarding = std::mem::take(&mut self.connect.onboarding);
+        if !session_connected || onboarding {
             let first = format!("{provider}/{}", models[0]);
             self.set_model(&first, client).await?;
+            if onboarding && provider == "haarness" && self.thread.provider == provider {
+                self.close_overlay();
+                self.notice = format!("{name} connected · /models to change the model");
+                return Ok(());
+            }
         }
-        self.connect.onboarding = false;
         self.open_overlay(Overlay::Models);
         self.overlay_filter = format!("{provider}/");
         self.notice = format!("{name} connected · pick a model");
@@ -1002,8 +1009,8 @@ mod tests {
         provider.methods[0].label = "Sign in to Haarness".into();
         assert_eq!(provider.status(), "Sign in to Haarness");
         provider.methods[0].description =
-            "Cloud models on your Haarness plan · no API key needed".into();
-        assert_eq!(provider.status(), "Cloud models on your Haarness plan");
+            "Free credits for new accounts · no API key needed".into();
+        assert_eq!(provider.status(), "Free credits for new accounts");
         provider.methods.clear();
         provider.note = Some("Local runtime".into());
         assert_eq!(provider.status(), "Local runtime");
