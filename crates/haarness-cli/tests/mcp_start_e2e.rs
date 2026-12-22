@@ -529,6 +529,10 @@ async fn a_launcher_from_a_node_version_manager_starts_without_the_shells_path()
     let address = unused_address().await;
     let child = server_command(&directory, address)
         .env("PATH", "/usr/bin:/bin")
+        // This computer's own nvm (GitHub's runners name one) is not the one under test.
+        .env_remove("NVM_DIR")
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("HAARNESS_MCP_PATH")
         .spawn()
         .expect("launch Haarness server");
     let client = Client::new();
