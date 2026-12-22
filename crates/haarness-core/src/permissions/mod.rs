@@ -868,8 +868,13 @@ impl PermissionEngine {
             .split_once(':')
             .is_some_and(|(permission, _)| is_path_permission(permission));
         let names_with = |rule: &PermissionRule, ignore_case: bool| {
-            rule_names(rule, &operation, &spellings, &self.real_folders, ignore_case)
-                && !passed_over(&rule.pattern)
+            rule_names(
+                rule,
+                &operation,
+                &spellings,
+                &self.real_folders,
+                ignore_case,
+            ) && !passed_over(&rule.pattern)
         };
         let names = |rule: &&PermissionRule| {
             names_with(
@@ -939,8 +944,9 @@ impl PermissionEngine {
         }
         let mut configured_at = self.rules.iter().enumerate().rposition(|(index, rule)| {
             let allow_fold = rule.decision == PermissionDecision::Allow && index >= self.builtin;
-            let ignore =
-                fold_path_case && path_op && (rule.decision == PermissionDecision::Deny || allow_fold);
+            let ignore = fold_path_case
+                && path_op
+                && (rule.decision == PermissionDecision::Deny || allow_fold);
             names_with(rule, ignore)
         });
         // On case-insensitive volumes (macOS), an allow rule that matched only
@@ -956,9 +962,10 @@ impl PermissionEngine {
                 .iter()
                 .any(|rule| rule.decision == PermissionDecision::Ask && names_with(rule, true))
         {
-            configured_at = self.rules.iter().rposition(|rule| {
-                names_with(rule, rule.decision == PermissionDecision::Deny)
-            });
+            configured_at = self
+                .rules
+                .iter()
+                .rposition(|rule| names_with(rule, rule.decision == PermissionDecision::Deny));
         }
         let configured = configured_at.map(|index| &self.rules[index]);
         let folded_ask_exists = fold_path_case
@@ -968,8 +975,10 @@ impl PermissionEngine {
                 .iter()
                 .any(|rule| rule.decision == PermissionDecision::Ask && names_with(rule, true));
         let grant_matches = |rule: &&PermissionRule| {
-            let ignore =
-                fold_path_case && path_op && rule.decision != PermissionDecision::Ask && !folded_ask_exists;
+            let ignore = fold_path_case
+                && path_op
+                && rule.decision != PermissionDecision::Ask
+                && !folded_ask_exists;
             names_with(rule, ignore)
         };
         let grant = self.session_rules.iter().rfind(grant_matches);

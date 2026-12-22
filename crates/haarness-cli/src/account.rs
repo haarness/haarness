@@ -422,14 +422,8 @@ pub async fn logout(paths: &super::Paths) -> Result<()> {
 fn rpc_mutates_control_plane(input: &Value) -> bool {
     match input.get("action").and_then(Value::as_str) {
         Some(
-            "login"
-            | "cancel"
-            | "logout"
-            | "select"
-            | "select-router"
-            | "create-workspace"
-            | "workspace-start"
-            | "workspace-stop",
+            "login" | "cancel" | "logout" | "select" | "select-router" | "create-workspace"
+            | "workspace-start" | "workspace-stop",
         ) => true,
         Some("remote-access") => input.get("change").is_some_and(Value::is_string),
         _ => false,
@@ -959,11 +953,14 @@ mod tests {
     /// account Desktop shows, as its Billing links do.
     #[tokio::test]
     async fn the_trial_link_opens_the_trial_entry_for_the_account_shown() {
-        let dir = std::env::temp_dir().join(format!("haarness-trial-link-{}", uuid::Uuid::now_v7()));
+        let dir =
+            std::env::temp_dir().join(format!("haarness-trial-link-{}", uuid::Uuid::now_v7()));
         let config = Config::new("https://cloud.example.com", dir.clone(), "haarness-cli").unwrap();
         let client = Client::new(config.clone()).unwrap();
         let opened = || async {
-            let value = rpc(&client, json!({"action":"web","page":"trial"})).await.unwrap();
+            let value = rpc(&client, json!({"action":"web","page":"trial"}))
+                .await
+                .unwrap();
             let url = reqwest::Url::parse(value["url"].as_str().unwrap()).unwrap();
             (url.path().to_owned(), url.query().map(str::to_owned))
         };

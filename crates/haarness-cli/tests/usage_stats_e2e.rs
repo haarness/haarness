@@ -562,13 +562,21 @@ async fn signing_in_links_this_install_to_the_account_at_once() {
     })
     .await;
     assert!(ok && text.contains(r#""type":"complete""#), "{text}");
-    assert_eq!(cloud.reports.lock().unwrap().len(), 3, "signing in again sent the report again");
+    assert_eq!(
+        cloud.reports.lock().unwrap().len(),
+        3,
+        "signing in again sent the report again"
+    );
     let status: Value = serde_json::from_str(
         &std::fs::read_to_string(directory.0.join("data/data/telemetry/state.json"))
             .expect("state"),
     )
     .expect("state is JSON");
-    assert_ne!(status["sentAs"].as_str(), Some(sent_as.as_str()), "{status}");
+    assert_ne!(
+        status["sentAs"].as_str(),
+        Some(sent_as.as_str()),
+        "{status}"
+    );
 
     // Off means off, signing in or not.
     let (ok, text) = output({

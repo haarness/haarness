@@ -1326,9 +1326,9 @@ fn billing_preface(
 /// service may give new accounts none.
 fn welcome() -> &'static str {
     static OFFICIAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *OFFICIAL.get_or_init(|| {
-        haarness_account::Config::from_env().is_ok_and(|config| config.official())
-    }) {
+    if *OFFICIAL
+        .get_or_init(|| haarness_account::Config::from_env().is_ok_and(|config| config.official()))
+    {
         "Haarness needs an AI model. New Haarness Cloud accounts come with free credits. Or use a \
          subscription or API key you have."
     } else {

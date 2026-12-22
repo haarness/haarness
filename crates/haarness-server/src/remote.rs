@@ -885,7 +885,9 @@ mod tests {
                     .body(Body::from(body))
                     .unwrap();
                 req.extensions_mut()
-                    .insert(ConnectInfo(crate::request_origin::Client::known(addr, peer)));
+                    .insert(ConnectInfo(crate::request_origin::Client::known(
+                        addr, peer,
+                    )));
                 let response = router.oneshot(req).await.unwrap();
                 let status = response.status();
                 let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();

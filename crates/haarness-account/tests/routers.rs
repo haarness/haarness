@@ -144,7 +144,13 @@ async fn an_abandoned_sign_in_keeps_the_chosen_router() {
     let server = tokio::spawn(async { axum::serve(listener, app).await.unwrap() });
     let client = Client::new(config.clone()).unwrap();
     let sign_in = || async {
-        client.begin_login(true).await.unwrap().finish().await.unwrap();
+        client
+            .begin_login(true)
+            .await
+            .unwrap()
+            .finish()
+            .await
+            .unwrap();
     };
 
     sign_in().await;

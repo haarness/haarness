@@ -2322,7 +2322,10 @@ impl ManagementService {
             // model refresh, so nothing goes into the provider key store.
             let account = haarness_account::Client::new(haarness_account::Config::from_env()?)?;
             let login = account.begin_login(method == "device").await?;
-            let usage = (self.paths.data.clone(), self.paths.config_dir().to_path_buf());
+            let usage = (
+                self.paths.data.clone(),
+                self.paths.config_dir().to_path_buf(),
+            );
             (
                 login.url.clone(),
                 login.code.clone().unwrap_or_default(),

@@ -4321,12 +4321,12 @@ fn check_working_dir(name: &str, cwd: &Path) -> CoreResult<()> {
             "MCP server \"{name}\" could not start: working directory {} is not a folder",
             cwd.display()
         ))),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(CoreError::Tool(
-            format!(
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Err(CoreError::Tool(format!(
                 "MCP server \"{name}\" could not start: folder {} does not exist (it may have been moved, deleted, or unmounted)",
                 cwd.display()
-            ),
-        )),
+            )))
+        }
         // Permission errors or other OS errors fall through to spawn.
         Err(_) => Ok(()),
     }
@@ -9557,10 +9557,8 @@ mod recovery_tests {
 
     #[test]
     fn missing_working_directory_reports_folder_name_clearly() {
-        let root = std::env::temp_dir().join(format!(
-            "haarness-mcp-missing-cwd-{}",
-            uuid::Uuid::now_v7()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("haarness-mcp-missing-cwd-{}", uuid::Uuid::now_v7()));
         std::fs::create_dir_all(&root).unwrap();
         assert!(check_working_dir("demo", &root).is_ok());
 

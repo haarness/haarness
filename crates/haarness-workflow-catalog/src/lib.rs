@@ -308,10 +308,7 @@ impl WorkflowCatalog {
     /// configuration folder when given (for `--data-dir` invocations that do
     /// not export `HAARNESS_DATA_DIR`), otherwise reading the environment.
     #[must_use]
-    pub fn for_workspace_with_config_dir(
-        workspace: &Path,
-        global_config: Option<&Path>,
-    ) -> Self {
+    pub fn for_workspace_with_config_dir(workspace: &Path, global_config: Option<&Path>) -> Self {
         let mut roots = Vec::new();
         // Match Haarness project-config discovery when Haarness starts in a
         // repository subdirectory: the nearest directory wins, then each
