@@ -1321,13 +1321,23 @@ mod tests {
         assert_eq!(output.metadata["exit"], 0);
         assert_eq!(output.metadata["stdout"], "started\n");
         // What it left running was stopped with it, and the call says so.
+        // Killed, it keeps its number until its new parent has reaped it.
         let pid = std::fs::read_to_string(root.join("pid")).unwrap();
-        let alive = std::process::Command::new("kill")
-            .args(["-0", pid.trim()])
-            .status()
-            .unwrap()
-            .success();
-        assert!(!alive, "sleep {pid} still runs");
+        let alive = || {
+            std::process::Command::new("kill")
+                .args(["-0", pid.trim()])
+                .status()
+                .unwrap()
+                .success()
+        };
+        let killed = std::time::Instant::now();
+        while alive() {
+            assert!(
+                killed.elapsed() < Duration::from_secs(5),
+                "sleep {pid} still runs"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         assert_eq!(output.metadata["leftovers"], true);
         assert!(output.text.contains("were stopped"), "{}", output.text);
         std::fs::remove_dir_all(root).unwrap();
