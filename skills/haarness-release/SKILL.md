@@ -453,7 +453,7 @@ Everything the release is served by comes from `haarness-cloud` (web app, `cloud
 workspace image. Deploy both from the pushed commits before publishing the binaries, so the
 download page, the served installers (`assets/install.{sh,ps1}`) and Cloud workspaces carry the
 release. The operator's runbook is `~/work/haarness/haarness-deploy` (`docs/operations.md`);
-`kubectl` runs on node1d only (`environments/prod/hosts`).
+`kubectl` runs on the k3s server only (`[k3s_server]` in `environments/prod/hosts`).
 
 ```sh
 cd ~/work/haarness/haarness-deploy
