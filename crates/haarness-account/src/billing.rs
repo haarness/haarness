@@ -85,6 +85,9 @@ pub struct Summary {
 /// The plan code the trial's allowance carries.
 pub const TRIAL_PLAN: &str = "trial";
 
+/// A credit is a tenth of a cent: a million nanos, of which a dollar has a billion.
+const CREDITS_IN_A_CENT: u128 = 10;
+
 /// [`Summary::plan`] for an account with no plan, trial or granted allowance.
 pub const NO_PLAN: &str = "No plan";
 
@@ -100,12 +103,18 @@ impl Summary {
     }
 
     /// Some AI credit of the account can pay for a request now: included credits, or purchased ones while they
-    /// pay ([`Summary::purchased_pays`]: overage on, or no plan) and are not on hold, on an active account.
+    /// pay ([`Summary::purchased_pays`]: overage on, or no plan) and are not on hold, on an active account. Less
+    /// than a cent of them is nothing left: it covers no request worth starting a chat on.
     /// Without it every Cloud model refuses, so a new chat's automatic model comes from another connected
     /// provider instead.
     #[must_use]
     pub fn can_pay(&self) -> bool {
-        let some = |credits: &str| credits.bytes().any(|byte| matches!(byte, b'1'..=b'9'));
+        let some = |credits: &str| {
+            let whole = credits.split_once('.').map_or(credits, |(whole, _)| whole);
+            whole
+                .parse()
+                .is_ok_and(|whole: u128| whole >= CREDITS_IN_A_CENT)
+        };
         self.account_status == "active"
             && (some(&self.included_credits)
                 || (self.purchased_pays && !self.purchased_frozen && some(&self.purchased_credits)))
@@ -786,6 +795,11 @@ mod tests {
                 .can_pay()
         );
         assert!(!summary(json!({"plan": "pro", "includedCredits": "0.000000"})).can_pay());
+        assert!(
+            !summary(json!({"purchasedCredits": "5.900000", "purchasedPays": true})).can_pay(),
+            "what is left once credits run out, under a cent"
+        );
+        assert!(summary(json!({"purchasedCredits": "10.000000", "purchasedPays": true})).can_pay());
         assert!(
             !summary(json!({"plan": "pro", "purchasedCredits": "20.000000"})).can_pay(),
             "on a plan with overage off"

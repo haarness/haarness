@@ -436,6 +436,16 @@ fn credit_advice(lead: &str, fits: &[String], next: &str) -> String {
     )
 }
 
+/// The lead of a refusal that names no amount: the credits have run out, or
+/// what is left is too little for this request.
+fn uncovered(run_out: bool) -> String {
+    if run_out {
+        "Your Haarness Cloud credits have run out".to_owned()
+    } else {
+        "Your Haarness Cloud credits can't cover this request".to_owned()
+    }
+}
+
 /// What Cloud's router adds to a refusal for an account that has never held
 /// credits: no plan, no trial and nothing purchased.
 const NEW_ACCOUNT: &str = "no plan, trial or purchased credits yet";
@@ -477,6 +487,12 @@ fn readable_with(error: CoreError, place: &str, refused: Refused<'_>) -> CoreErr
                     format!("This request needs more Haarness Cloud credits than the {usd} left")
                 }
             });
+        // Under a cent, with no model it covers, is nothing left. "Can't
+        // cover this request" reads as if another model might do: it had a
+        // person try 28 of them in ten minutes.
+        let crumbs = left
+            .as_ref()
+            .is_some_and(|(nanos, _)| fits.is_empty() && dollars(*nanos).is_none());
         if message.contains(NEW_ACCOUNT) {
             // Nothing ran out: a new account starts with nothing, and
             // neither "included credits" nor "overage" means anything yet.
@@ -488,13 +504,7 @@ fn readable_with(error: CoreError, place: &str, refused: Refused<'_>) -> CoreErr
             // Overage means nothing without a plan: whatever credits the
             // account holds already paid, so only more of them, the trial or
             // a plan help.
-            let lead = short.unwrap_or_else(|| {
-                if credits_left(&message) {
-                    "Your Haarness Cloud credits can't cover this request".to_owned()
-                } else {
-                    "Your Haarness Cloud credits have run out".to_owned()
-                }
-            });
+            let lead = short.unwrap_or_else(|| uncovered(crumbs || !credits_left(&message)));
             let next = if message.contains(TRIAL_OPEN) {
                 format!("start the free trial, add credits or choose a plan under Billing{place}.")
             } else {
@@ -506,7 +516,11 @@ fn readable_with(error: CoreError, place: &str, refused: Refused<'_>) -> CoreErr
             // buying more does not turn it on. With overage off the router
             // names the purchased balance as what is available, and what is
             // left is the plan's own.
-            let lead = "Your included Haarness Cloud credits can't cover this request";
+            let lead = if crumbs {
+                "Your included Haarness Cloud credits have run out"
+            } else {
+                "Your included Haarness Cloud credits can't cover this request"
+            };
             if credits_left(&message) {
                 credit_advice(
                     lead,
@@ -528,9 +542,7 @@ fn readable_with(error: CoreError, place: &str, refused: Refused<'_>) -> CoreErr
                  details."
             )
         } else {
-            let lead = short.unwrap_or_else(|| {
-                "Your Haarness Cloud credits can't cover this request".to_owned()
-            });
+            let lead = short.unwrap_or_else(|| uncovered(crumbs || !credits_left(&message)));
             credit_advice(
                 &lead,
                 &fits,
@@ -1154,7 +1166,7 @@ mod tests {
                 .into(),
         );
         assert!(
-            matches!(readable(spent), CoreError::Provider(m) if m.starts_with("Your Haarness Cloud credits can't cover this request."))
+            matches!(readable(spent), CoreError::Provider(m) if m.starts_with("Your Haarness Cloud credits have run out. Add credits"))
         );
         let other = CoreError::Provider("HTTP 500: boom".into());
         assert!(matches!(readable(other), CoreError::Provider(m) if m == "HTTP 500: boom"));
@@ -1439,11 +1451,38 @@ mod tests {
              request. Add credits or choose a plan under Billing at \
              https://haarness.ai/app/billing."
         );
-        // Under a cent is nothing worth naming.
+        // Under a cent is nothing left, and another model won't help.
         assert_eq!(
             word("available 5900000; the account is not on a plan; 5900000 nanos left"),
-            "Your Haarness Cloud credits can't cover this request. Add credits or choose a plan \
-             under Billing at https://haarness.ai/app/billing."
+            "Your Haarness Cloud credits have run out. Add credits or choose a plan under \
+             Billing at https://haarness.ai/app/billing."
+        );
+        assert_eq!(
+            word("available 5900000, overage opt-in true; 5900000 nanos left"),
+            "Your Haarness Cloud credits have run out. Add credits or choose a plan under \
+             Billing at https://haarness.ai/app/billing."
+        );
+        // Unless one is cheap enough even for that.
+        assert_eq!(
+            word(
+                "available 5900000; the account is not on a plan; 5900000 nanos left, enough \
+                 for openai/gpt-6-luna"
+            ),
+            "Your Haarness Cloud credits can't cover this request; GPT-6 Luna fits what's left. \
+             Choose it for this chat, or add credits or choose a plan under Billing at \
+             https://haarness.ai/app/billing."
+        );
+        // On a plan with overage off and its own credits spent, purchased
+        // ones only wait for overage.
+        assert_eq!(
+            word("available 5000000000, overage opt-in false; 5900000 nanos left"),
+            "Your included Haarness Cloud credits have run out. Turn on overage under Billing at \
+             https://haarness.ai/app/billing so your purchased credits pay."
+        );
+        assert_eq!(
+            word("available 0, overage opt-in false; 40000000 nanos left"),
+            "Your included Haarness Cloud credits can't cover this request. Add credits and turn \
+             on overage under Billing at https://haarness.ai/app/billing, or choose a plan."
         );
         // On a plan with overage off, what is left is the plan's: the
         // models it covers, then overage for the purchased credits.
