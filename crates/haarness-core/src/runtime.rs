@@ -1090,7 +1090,9 @@ fn stop_failure_categories(error: &CoreError) -> (&'static str, &'static str) {
     };
     let lower = message.to_ascii_lowercase();
     let status = http_status(&lower);
-    let kind = if matches!(status, Some(401 | 403))
+    let kind = if spending_cap_reached(message) {
+        "rate_limit"
+    } else if matches!(status, Some(401 | 403))
         || [
             "unauthorized",
             "authentication_error",
@@ -1133,6 +1135,23 @@ fn http_status(lower: &str) -> Option<u16> {
             (digits == 3).then(|| rest[..3].parse().ok()).flatten()
         })
     })
+}
+
+/// A refusal because the account reached the spending cap set for it, or used
+/// up what it paid in advance: Google's "Spend cap breached for project …"
+/// (a 403, though nothing is wrong with the key), "Your project has exceeded
+/// its monthly spending cap" and "Your prepayment credits are depleted"
+/// (429). It stands until someone raises the cap or pays, on every model.
+fn spending_cap_reached(raw: &str) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    http_status(&lower).is_some_and(|status| (400..500).contains(&status))
+        && [
+            "spend cap",
+            "spending cap",
+            "prepayment credits are depleted",
+        ]
+        .iter()
+        .any(|words| lower.contains(words))
 }
 
 /// What a person reads when their OpenAI API account cannot pay. A ChatGPT
@@ -1569,7 +1588,10 @@ fn retry_delay(error: &CoreError, attempt: u8) -> Option<std::time::Duration> {
     // leaves out) names a wait all the same, but no wait lifts it; nor does
     // a wait of seconds lift a day's quota used up, which Google names with
     // the same short wait as a minute's.
-    if quota_limits(&lower).any(|limit| limit == 0) || names_daily_quota(&lower) {
+    if quota_limits(&lower).any(|limit| limit == 0)
+        || names_daily_quota(&lower)
+        || spending_cap_reached(message)
+    {
         return None;
     }
     let Some(advised) = named_wait(&lower) else {
@@ -2406,8 +2428,9 @@ fn describe_failure(error: &CoreError, provider: Option<&str>, advice: bool) -> 
 /// models it lists now, so a chat whose model was retired (or that the
 /// account's plan leaves out) has a way on. Nothing stops a model missing
 /// from the list from being sent: the provider decides, and this only words
-/// its refusal. A refusal reads as a retired model only when the provider's
-/// list lacks the model too; `None` for any other failure.
+/// its refusal. A refusal reads as a retired model when it says so
+/// ([`retires_model`]), or when it says the model is unknown and the
+/// provider's list lacks it too; `None` for any other failure.
 fn describe_model_refusal(
     error: &CoreError,
     info: &haarness_protocol::ProviderInfo,
@@ -2609,7 +2632,11 @@ fn describe_model_refusal(
             used
         });
     }
-    if model_metadata(&info.models, model).is_some() || !refuses_unknown_model(&lower, model) {
+    // Words that say the model is gone need no list to agree with them: the
+    // list may be the one built into this version, or as old as the refusal.
+    if !refuses_unknown_model(&lower, model)
+        || (model_metadata(&info.models, model).is_some() && !retires_model(&lower, model))
+    {
         return None;
     }
     Some(match (others.as_slice(), advice) {
@@ -2832,6 +2859,10 @@ fn ollama_window_refused(lower: &str) -> Option<u64> {
     digits.parse().ok()
 }
 
+/// How long a turn that failed because its model was refused waits for the
+/// provider's list of models before it says so.
+const MODEL_REREAD_WAIT: std::time::Duration = std::time::Duration::from_secs(4);
+
 /// `8,192` for 8192: the way a number reads at a glance.
 fn grouped_number(value: u64) -> String {
     let digits = value.to_string();
@@ -2843,6 +2874,64 @@ fn grouped_number(value: u64) -> String {
         out.push(digit);
     }
     out
+}
+
+/// Whether a refusal is of a setting or an input rather than of the model it
+/// names ("reasoning_effort is not supported with gpt-…"): that model is
+/// still offered. A model's own name says nothing here (`sonar-reasoning`).
+fn refuses_a_setting(lower: &str, model: &str) -> bool {
+    const SETTINGS: [&str; 8] = [
+        "reasoning",
+        "effort",
+        "parameter",
+        "temperature",
+        "image",
+        "tool",
+        "modalit",
+        "feature",
+    ];
+    let words = if model.is_empty() {
+        lower.to_owned()
+    } else {
+        lower.replace(model, "")
+    };
+    SETTINGS.iter().any(|word| words.contains(word))
+}
+
+/// Whether a provider's refusal says the model it names is gone for good:
+/// "The model '…' has reached its end of life on 2026-10-03 and is no longer
+/// available" (NVIDIA), "The model `…` has been decommissioned and is no
+/// longer supported" (Groq). The model has to be what the sentence is about,
+/// which tells it from "top_p has been deprecated for …" and from
+/// "…: top_k is no longer supported".
+fn retires_model(lower: &str, model: &str) -> bool {
+    const GONE: [&str; 11] = [
+        "end of life",
+        "end-of-life",
+        "no longer available",
+        "no longer supported",
+        "no longer offered",
+        "been deprecated",
+        "been decommissioned",
+        "been discontinued",
+        "been retired",
+        "been shut down",
+        "been sunset",
+    ];
+    let model = model.to_ascii_lowercase();
+    if model.is_empty() {
+        return false;
+    }
+    lower.match_indices(model.as_str()).any(|(at, _)| {
+        let rest =
+            lower[at + model.len()..].trim_start_matches(['\'', '"', '`', '’', '”', '*', ')', ' ']);
+        let said = rest.split_once(". ").map_or(rest, |(said, _)| said);
+        ["has ", "is ", "was "]
+            .iter()
+            .any(|verb| said.starts_with(verb))
+            && GONE.iter().any(|words| said.contains(words))
+            && !refuses_a_setting(said, &model)
+    })
 }
 
 /// Whether a provider's refusal says it does not know the model: a 404 about
@@ -2867,18 +2956,6 @@ fn refuses_unknown_model(lower: &str, model: &str) -> bool {
         "is not available",
         "unknown",
     ];
-    // A refusal of a setting names the model too ("reasoning_effort is not
-    // supported with gpt-…"): that model is still offered.
-    const SETTINGS: [&str; 8] = [
-        "reasoning",
-        "effort",
-        "parameter",
-        "temperature",
-        "image",
-        "tool",
-        "modalit",
-        "feature",
-    ];
     // A server error is no answer about the model.
     if ["http 5", "status 5"]
         .iter()
@@ -2891,7 +2968,11 @@ fn refuses_unknown_model(lower: &str, model: &str) -> bool {
     }
     let model = model.to_ascii_lowercase();
     let names_model = !model.is_empty() && lower.contains(&model);
-    if SETTINGS.iter().any(|word| lower.contains(word)) {
+    if retires_model(lower, &model) {
+        return true;
+    }
+    // A refusal of a setting names the model too.
+    if refuses_a_setting(lower, &model) {
         return false;
     }
     let not_found = lower.contains("http 404") || lower.contains("status 404");
@@ -3060,6 +3141,13 @@ fn describe_error(error: &CoreError, provider: Option<&str>) -> String {
     }
     if provider == Some("OpenAI") && openai_out_of_credit(raw) {
         return OPENAI_OUT_OF_CREDIT.into();
+    }
+    if spending_cap_reached(raw) {
+        let name = provider.unwrap_or("provider");
+        return format!(
+            "Your {name} account has reached its spending cap, or has no credit left. Raise the cap or add credit with {}, or choose a model from another provider.",
+            provider.unwrap_or("the provider")
+        );
     }
     if let Some((message, code, kind)) = provider_error_fields(raw) {
         let label = code.or_else(|| {
@@ -11492,6 +11580,27 @@ impl RunnerTask {
         }
     }
 
+    /// A provider that refuses this turn's model may have retired it since
+    /// its list was last read, or its list was never read and this version's
+    /// own stands in for it. The list is read again before the failure is
+    /// worded, so it names models offered now and the pickers drop the one
+    /// that is gone.
+    async fn reread_models_if_refused(&self, error: &CoreError) {
+        let CoreError::Provider(raw) = error else {
+            return;
+        };
+        if !refuses_unknown_model(&raw.to_ascii_lowercase(), &self.turn.model) {
+            return;
+        }
+        let Some(provider) = self.providers.get(&self.turn.provider) else {
+            return;
+        };
+        tokio::select! {
+            () = self.cancel.cancelled() => {}
+            _ = tokio::time::timeout(MODEL_REREAD_WAIT, provider.refresh_models(true)) => {}
+        }
+    }
+
     /// The transcript's words for a failure of this turn, naming its provider.
     fn visible_error(&self, error: &CoreError) -> String {
         let info = self
@@ -11643,6 +11752,9 @@ impl RunnerTask {
             // A turn the runtime stopped (server shutdown, upgrade) must not
             // read like the user's own stop.
             let stop_reason = self.runtime_stop_reason(error_value);
+            if stop_reason.is_none() {
+                self.reread_models_if_refused(error_value).await;
+            }
             // A stop is an outcome someone asked for, not a failure; keep
             // ERROR for turns that actually broke.
             if matches!(error_value, CoreError::Cancelled) {
@@ -30926,6 +31038,25 @@ mod tests {
             super::describe_error(&spent, Some("OpenAI")),
             super::OPENAI_OUT_OF_CREDIT
         );
+        // Google's three ways to say the money set aside is spent: none is a
+        // refused key, and no wait helps.
+        for raw in [
+            "HTTP 403 Forbidden: Spend cap breached for project 123456789012.",
+            "HTTP 429 Too Many Requests: Your project has exceeded its monthly spending cap. Please go to AI Studio to manage your project spend cap. Please retry in 21s.",
+            "HTTP 429 Too Many Requests: Your prepayment credits are depleted. Please go to AI Studio to manage your project and billing.",
+        ] {
+            let spent = CoreError::Provider(raw.into());
+            assert_eq!(
+                super::describe_error(&spent, Some("Google Gemini")),
+                "Your Google Gemini account has reached its spending cap, or has no credit left. Raise the cap or add credit with Google Gemini, or choose a model from another provider."
+            );
+            assert!(super::retry_delay(&spent, 1).is_none(), "{raw}");
+            assert_eq!(
+                super::stop_failure_categories(&spent),
+                ("provider", "rate_limit"),
+                "{raw}"
+            );
+        }
         assert_eq!(
             super::user_facing_error(&CoreError::Provider("HTTP 429: insufficient_quota".into())),
             "Provider rate limit or quota reached. Wait and retry, or check the account quota."
@@ -31329,6 +31460,72 @@ mod tests {
             let error = CoreError::Provider(raw.into());
             assert!(
                 super::describe_model_refusal(&error, &catalog, "gpt-0", true).is_none(),
+                "{raw}"
+            );
+        }
+        // Words that say the model is gone are enough, though the list still
+        // has it: a list built into this version, or read before it went.
+        let mut nemotron = model_info("nvidia/nemotron-3-super-120b-a12b", 262_144);
+        nemotron.display_name = "Nemotron 3 Super 120B".into();
+        let mut newer = model_info("nvidia/nemotron-3.5-super-vl-120b-a12b", 262_144);
+        newer.display_name = "Nemotron 3.5 Super VL 120B".into();
+        let nvidia = haarness_protocol::ProviderInfo {
+            id: "nvidia".into(),
+            name: "NVIDIA NIM".into(),
+            authenticated: true,
+            models: vec![nemotron.clone(), newer],
+        };
+        let ended = CoreError::Provider(
+            "HTTP 410 Gone: The model 'nvidia/nemotron-3-super-120b-a12b' has reached its end of life on 2026-10-03T09:00:00Z and is no longer available.".into(),
+        );
+        assert_eq!(
+            super::describe_model_refusal(&ended, &nvidia, &nemotron.id, true).as_deref(),
+            Some(
+                "NVIDIA NIM no longer offers Nemotron 3 Super 120B. Choose another model for this chat, such as Nemotron 3.5 Super VL 120B."
+            )
+        );
+        for (raw, model, gone) in [
+            (
+                "HTTP 400 Bad Request: The model `llama-3.1-70b-versatile` has been decommissioned and is no longer supported. Please refer to https://console.groq.com/docs/deprecations for a recommendation on which model to use instead.",
+                "llama-3.1-70b-versatile",
+                true,
+            ),
+            (
+                "HTTP 404 Not Found: The model `gpt-4-32k` has been deprecated, learn more here: https://platform.openai.com/docs/deprecations",
+                "gpt-4-32k",
+                true,
+            ),
+            // The model's own name is no setting.
+            (
+                "HTTP 400 Bad Request: Model sonar-reasoning-pro is no longer available",
+                "sonar-reasoning-pro",
+                true,
+            ),
+            (
+                "HTTP 400 Bad Request: top_p has been deprecated for claude-opus-6",
+                "claude-opus-6",
+                false,
+            ),
+            (
+                "HTTP 400 Bad Request: claude-opus-6: top_k is no longer supported",
+                "claude-opus-6",
+                false,
+            ),
+            (
+                "HTTP 400 Bad Request: claude-opus-6 is no longer available with this parameter",
+                "claude-opus-6",
+                false,
+            ),
+            // What the next sentence suggests is no part of it.
+            (
+                "HTTP 400 Bad Request: Model acme-7 has been retired. Use one with reasoning, such as acme-9.",
+                "acme-7",
+                true,
+            ),
+        ] {
+            assert_eq!(
+                super::retires_model(&raw.to_ascii_lowercase(), model),
+                gone,
                 "{raw}"
             );
         }

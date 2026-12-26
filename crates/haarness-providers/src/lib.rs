@@ -974,6 +974,9 @@ const fn preset_with_static_models(
 /// Built-in compatible presets. They are always advertised, then connected by
 /// a conventional environment variable or owner-only `auth.json` record.
 /// Endpoints and canonical variable names are verified against provider docs.
+/// Providers retire the models named here on their own schedule:
+/// `scripts/check-provider-models.py` compares them with what each provider
+/// serves now, and a release does not ship with one that is gone.
 pub const COMPAT_PRESETS: &[CompatiblePreset] = &[
     preset_with_models(
         "groq",
@@ -987,13 +990,7 @@ pub const COMPAT_PRESETS: &[CompatiblePreset] = &[
         "Mistral",
         "https://api.mistral.ai/v1",
         &["MISTRAL_API_KEY"],
-        &[
-            "mistral-large-4-0",
-            "mistral-medium-3-5",
-            "mistral-small-latest",
-            "mistral-large-latest",
-            "devstral-latest",
-        ],
+        &["mistral-large-4", "mistral-small-latest"],
     ),
     preset_with_models(
         "xai",
@@ -1016,7 +1013,7 @@ pub const COMPAT_PRESETS: &[CompatiblePreset] = &[
         "Together AI",
         "https://api.together.ai/v1",
         &["TOGETHER_API_KEY"],
-        &["zai-org/GLM-5.1", "moonshotai/Kimi-K2.6"],
+        &["zai-org/GLM-5.3", "moonshotai/Kimi-K3"],
     ),
     preset_with_aliases(
         "fireworks-ai",
@@ -1024,7 +1021,7 @@ pub const COMPAT_PRESETS: &[CompatiblePreset] = &[
         "Fireworks AI",
         "https://api.fireworks.ai/inference/v1",
         &["FIREWORKS_API_KEY"],
-        &["accounts/fireworks/models/kimi-k2-instruct-0905"],
+        &["accounts/fireworks/models/glm-5p4"],
     ),
     preset_with_models(
         "openrouter",
@@ -1052,7 +1049,11 @@ pub const COMPAT_PRESETS: &[CompatiblePreset] = &[
         "NVIDIA NIM",
         "https://integrate.api.nvidia.com/v1",
         &["NVIDIA_API_KEY"],
-        &["nvidia/nemotron-3-super-120b-a12b"],
+        // Not Nemotron 3 Super, which NVIDIA stopped serving on 2026-10-03.
+        &[
+            "nvidia/nemotron-3.5-super-vl-120b-a12b",
+            "z-ai/glm-5.3-flash",
+        ],
     ),
     preset_with_models(
         "zai",
@@ -1099,39 +1100,36 @@ pub const COMPAT_PRESETS: &[CompatiblePreset] = &[
         "Moonshot AI",
         "https://api.moonshot.ai/v1",
         &["MOONSHOT_API_KEY"],
-        // kimi-k2.5 and kimi-k2-thinking were retired on 2026-08-31 and 2026-05-25.
-        &["kimi-k3", "kimi-k2.6"],
+        // Not kimi-k2.6, which Moonshot has deprecated.
+        &["kimi-k3", "kimi-k3.1-pro"],
     ),
     preset_with_models(
         "siliconflow",
         "SiliconFlow",
         "https://api.siliconflow.com/v1",
         &["SILICONFLOW_API_KEY"],
-        &["openai/gpt-oss-120b", "Qwen/Qwen3-Coder-480B-A35B-Instruct"],
+        &["zai-org/GLM-5.3", "moonshotai/Kimi-K3"],
     ),
     preset_with_models(
         "siliconflow-cn",
         "SiliconFlow (China)",
         "https://api.siliconflow.cn/v1",
         &["SILICONFLOW_CN_API_KEY"],
-        &[
-            "deepseek-ai/DeepSeek-V3.2",
-            "Qwen/Qwen3-Coder-480B-A35B-Instruct",
-        ],
+        &["deepseek-ai/DeepSeek-V4.1-Flash", "zai-org/GLM-5.3"],
     ),
     preset_with_models(
         "nebius",
         "Nebius Token Factory",
         "https://api.tokenfactory.nebius.com/v1",
         &["NEBIUS_API_KEY"],
-        &["openai/gpt-oss-120b", "meta-llama/Llama-3.3-70B-Instruct"],
+        &["zai-org/GLM-5.4", "openai/gpt-oss-120b"],
     ),
     preset_with_models(
         "requesty",
         "Requesty",
         "https://router.requesty.ai/v1",
         &["REQUESTY_API_KEY"],
-        &["gpt-5.4", "claude-sonnet-4-6"],
+        &["openai/gpt-6.2-sol", "anthropic/claude-sonnet-5-6"],
     ),
     preset_with_aliases(
         "novita-ai",
@@ -1139,7 +1137,7 @@ pub const COMPAT_PRESETS: &[CompatiblePreset] = &[
         "NovitaAI",
         "https://api.novita.ai/openai",
         &["NOVITA_API_KEY"],
-        &["openai/gpt-oss-120b", "deepseek/deepseek-v3.2"],
+        &["zai-org/glm-5.4", "deepseek/deepseek-v4.1-flash"],
     ),
     preset_with_models(
         "ollama-cloud",
@@ -1170,31 +1168,28 @@ pub const COMPAT_PRESETS: &[CompatiblePreset] = &[
         "Upstage",
         "https://api.upstage.ai/v1/solar",
         &["UPSTAGE_API_KEY"],
-        &["solar-pro3", "solar-mini"],
+        &["solar-pro4", "solar-mini4"],
     ),
     preset_with_models(
         "digitalocean",
         "DigitalOcean Gradient AI",
         "https://inference.do-ai.run/v1",
         &["DIGITALOCEAN_ACCESS_TOKEN"],
-        &["openai-gpt-5.4", "llama3.3-70b-instruct"],
+        &["openai-gpt-6.2-sol", "glm-5.3"],
     ),
     preset_with_models(
         "wandb",
         "Weights & Biases",
         "https://api.inference.wandb.ai/v1",
         &["WANDB_API_KEY"],
-        &[
-            "meta-llama/Llama-3.3-70B-Instruct",
-            "Qwen/Qwen3-Coder-480B-A35B-Instruct",
-        ],
+        &["zai-org/GLM-5.3", "deepseek-ai/DeepSeek-V4.1-Flash"],
     ),
     preset_with_models(
         "chutes",
         "Chutes",
         "https://llm.chutes.ai/v1",
         &["CHUTES_API_KEY"],
-        &["deepseek-ai/DeepSeek-V3.2-TEE", "moonshotai/Kimi-K3-TEE"],
+        &["zai-org/GLM-5.4", "moonshotai/Kimi-K3-TEE"],
     ),
 ];
 

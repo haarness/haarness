@@ -1185,13 +1185,19 @@ fn apply_known_compatible_metadata(provider: &str, info: &mut ModelInfo) {
         }
         ("mistral", "mistral-large-latest") => info.display_name = "Mistral Large".into(),
         ("mistral", "devstral-latest") => info.display_name = "Devstral".into(),
-        ("openrouter", "openrouter/auto") => info.display_name = "Auto Router".into(),
+        // It picks a model that reads what the request holds, and OpenRouter
+        // lists it as reading images.
+        ("openrouter", "openrouter/auto") => {
+            info.display_name = "Auto Router".into();
+            info.images = true;
+        }
         ("cerebras" | "sambanova", "gpt-oss-120b") | ("huggingface", "openai/gpt-oss-120b") => {
             info.display_name = "GPT-OSS 120B".into();
             info.reasoning = true;
         }
-        ("nvidia", "nvidia/nemotron-3-super-120b-a12b") => {
-            info.display_name = "Nemotron 3 Super 120B".into();
+        ("nvidia", "nvidia/nemotron-3.5-super-vl-120b-a12b") => {
+            info.display_name = "Nemotron 3.5 Super VL 120B".into();
+            info.images = true;
         }
         ("zai", id) if id.starts_with("glm-") => {
             if id == "glm-5.1" {

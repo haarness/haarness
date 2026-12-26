@@ -222,6 +222,7 @@ impl FailureKind {
             "has used up ",
             "out of credit",
             "has no credit left",
+            "has reached its spending cap",
         ]) || super::cloud_billing_advice(text)
         {
             return Self::Quota;
@@ -529,6 +530,20 @@ mod tests {
                 &anthropic,
                 "claude-sonnet-5-5",
                 Quota,
+            ),
+            // Google answers a spending cap reached as a refused key would be.
+            (
+                "HTTP 403 Forbidden: Spend cap breached for project 123456789012.",
+                &gemini,
+                "gemini-3-flash-preview",
+                Quota,
+            ),
+            // A model gone for good, though the list still has it.
+            (
+                "HTTP 410 Gone: The model 'qwen/qwen3.5-397b-a17b' has reached its end of life on 2026-10-03T09:00:00Z and is no longer available.",
+                &nvidia,
+                "qwen/qwen3.5-397b-a17b",
+                ModelUnavailable,
             ),
             // Keys and sign-ins.
             (

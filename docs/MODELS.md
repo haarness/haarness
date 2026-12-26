@@ -35,6 +35,17 @@ and invalid responses retain the last successful catalog. Before any successful
 fetch, configured/embedded models provide the offline fallback. The cache is held
 in memory for the server lifetime.
 
+A provider that refuses a turn's model as unknown or retired has its list read again
+before the failure is worded (four seconds at most), so the chat names models offered
+now and the pickers drop the one that is gone. A refusal that says the model is gone
+for good ("has reached its end of life", "has been decommissioned") reads as "no longer
+offers" even while a list still has it.
+
+The embedded models of the compatible presets (`COMPAT_PRESETS`) go stale as providers
+retire them. `python3 scripts/check-provider-models.py` compares them with each
+provider's public list, or with models.dev where a list needs a key, and fails when one
+is gone; it runs before every release.
+
 Live refresh is implemented for OpenAI API keys and the ChatGPT account catalog,
 Anthropic, Gemini, GitHub Copilot and compatible model-list endpoints, including
 detected local runtimes. Explicit model allowlists and configured cloud
@@ -120,6 +131,18 @@ one that adds or ends a long-context tier. The script reads OpenRouter's catalog
 but never a provider's page: confirming a price is a person's job. Fix or add the
 entry in haarness-cloud from the provider's page with today's `checked` date,
 then `--sync` copies the table here.
+
+## Provider fixes: 2026-12-26
+
+Found in a week of failed turns (19 to 25 December).
+
+| Provider | Change |
+| --- | --- |
+| NVIDIA NIM | The built-in model, Nemotron 3 Super, reached its end of life on 2026-10-03, and a chat on it failed with the raw refusal. The built-in models are Nemotron 3.5 Super VL and GLM-5.3 Flash, and a model any provider says is gone for good is named as no longer offered, with models it lists now. |
+| Together AI, Fireworks, SiliconFlow, Nebius, Requesty, NovitaAI, Upstage, DigitalOcean, Weights & Biases, Chutes, Mistral, Moonshot | Built-in models these no longer serve, or have deprecated, are replaced by current ones. They only stand in until the provider's own list is read. |
+| Gemini | An account at its spending cap ("Spend cap breached for project …", a 403) read as a refused key. It now says the cap is reached and what helps, counts as a quota, and is not waited for. |
+| Haarness Cloud | Under a cent of credits left, with no model it covers, reads "Your Haarness Cloud credits have run out" instead of "can't cover this request", which had someone try 28 models in ten minutes. A new chat's automatic model then comes from another connected provider. |
+| OpenRouter | Auto Router reads images. It was refused here before OpenRouter's list was read. |
 
 ## Claude 5.6: 2026-12-22
 

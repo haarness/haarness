@@ -84,6 +84,8 @@ git commit -am "Cargo.lock follows Haarness Router $v" && git push   # before bu
 1. Native and Cloud Git status, HEAD, remotes, current manifests; versions match.
 2. `cargo test --workspace`, Desktop `npm run typecheck` and `npm test`, SDK build/tests,
    `sh scripts/check-commercial-boundary.sh`, `python3 scripts/test-release-publish.py`.
+   `python3 scripts/check-provider-models.py`: a model built in for a provider that has since
+   retired it is what a new chat there starts on, and fails.
    In the Cloud checkout: `cargo test --locked --workspace` with
    `HAARNESS_CLOUD_TEST_DATABASE_URL` set (a missing database skips the store, worker, api,
    router and gateway tests, which is not proof) and `npm test --prefix web`. In haarness-router
