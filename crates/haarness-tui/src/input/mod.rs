@@ -3,6 +3,7 @@
 pub mod composer;
 pub(crate) mod meta;
 pub mod mouse;
+mod pasted_keys;
 
 use anyhow::Result;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};

@@ -6,16 +6,24 @@
 //! focused approval and type into the prompt. When those keys arrived
 //! together, in the same read, they are one Alt key again; so is an Escape
 //! typed and followed by an arrow within one read.
+//!
+//! On Windows the console hands a paste over as the keys that would type it
+//! (crossterm has no paste event there), so each of its line ends was an
+//! Enter that sent what stood before it. Keys no hand is fast enough for,
+//! with an Enter among them, are one paste again ([`super::pasted_keys`]).
 
 use std::collections::VecDeque;
-use std::future::Future;
+use std::future::{Future, poll_fn};
 use std::io;
+use std::pin::pin;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{
     Event, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind,
 };
 use futures::{FutureExt as _, StreamExt};
+
+use super::pasted_keys;
 
 /// The longest sequence after the doubled Escape: `[1;16A`.
 const LONGEST: usize = 6;
@@ -64,16 +72,52 @@ pub(crate) struct TerminalInput<S = EventStream> {
     batch: Option<u64>,
     /// How many reads there have been, which numbers them.
     reads: u64,
+    /// The last moment the terminal was known to have nothing waiting.
+    quiet_at: Instant,
+    /// Whether the terminal hands a paste over as the keys that would type
+    /// it, as the Windows console does.
+    pastes_as_keys: bool,
+    /// How many events at the front of `ready` were found to be no paste.
+    typed: usize,
+    /// When the last key that writes text was read, of those handed out.
+    wrote_at: Option<Instant>,
 }
 
-/// An event taken from the terminal, when, and the number of its read. The
-/// time is the event's own (a read numbered earlier can still be handing
-/// over events); the number only tells which events came together.
-type Queued = (io::Result<Event>, Instant, u64);
+/// An event taken from the terminal.
+pub(crate) struct Queued {
+    pub(crate) event: io::Result<Event>,
+    /// It came after this moment, when nothing was waiting.
+    pub(crate) since: Instant,
+    /// When it was taken. The time is the event's own: a read numbered
+    /// earlier can still be handing over events.
+    pub(crate) read_at: Instant,
+    /// The number of its read, which only tells which events came together.
+    read: u64,
+}
+
+/// Notes when a wait for the terminal ends, by an event or by being dropped
+/// for something else to do: until then nothing was waiting there.
+struct Waiting<'a> {
+    waited: bool,
+    quiet_at: &'a mut Instant,
+    batch: &'a mut Option<u64>,
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        if self.waited {
+            *self.quiet_at = Instant::now();
+            *self.batch = None;
+        }
+    }
+}
 
 impl TerminalInput {
     pub(crate) fn new() -> Self {
-        Self::reading(EventStream::new())
+        Self {
+            pastes_as_keys: cfg!(windows),
+            ..Self::reading(EventStream::new())
+        }
     }
 }
 
@@ -85,6 +129,10 @@ impl<S: Source> TerminalInput<S> {
             read_at: Instant::now(),
             batch: None,
             reads: 0,
+            quiet_at: Instant::now(),
+            pastes_as_keys: false,
+            typed: 0,
+            wrote_at: None,
         }
     }
 
@@ -99,13 +147,50 @@ impl<S: Source> TerminalInput<S> {
         self.reads
     }
 
-    /// An event the source already has, stamped now and with its read.
-    fn take_ready(&mut self) -> Option<Queued> {
+    /// Queues `event`, stamped now and with its read.
+    fn queue(&mut self, event: io::Result<Event>) {
+        let entry = Queued {
+            event,
+            since: self.quiet_at,
+            read_at: Instant::now(),
+            read: self.read_number(),
+        };
+        self.ready.push_back(entry);
+    }
+
+    /// Queues an event the source already has; false when it has none.
+    fn queue_ready(&mut self) -> bool {
         let Some(event) = self.source.ready() else {
             self.batch = None;
-            return None;
+            self.quiet_at = Instant::now();
+            return false;
         };
-        Some((event, Instant::now(), self.read_number()))
+        self.queue(event);
+        true
+    }
+
+    /// Waits for an event and queues it; false once the terminal is closed.
+    /// Cancel safe: an event taken is queued.
+    async fn queue_next(&mut self) -> bool {
+        let event = {
+            let mut waiting = Waiting {
+                waited: false,
+                quiet_at: &mut self.quiet_at,
+                batch: &mut self.batch,
+            };
+            let mut next = pin!(self.source.next());
+            poll_fn(|context| {
+                let polled = next.as_mut().poll(context);
+                waiting.waited |= polled.is_pending();
+                polled
+            })
+            .await
+        };
+        let Some(event) = event else {
+            return false;
+        };
+        self.queue(event);
+        true
     }
 
     /// When the event [`Self::next`] handed out last was read.
@@ -117,12 +202,8 @@ impl<S: Source> TerminalInput<S> {
     /// came before now. What the terminal sent is read (and stamped) to
     /// tell; pointer motion, scrolling, focus and resizes do not count.
     pub(crate) fn input_waiting(&mut self) -> bool {
-        while self.ready.len() < READ_AHEAD
-            && let Some(entry) = self.take_ready()
-        {
-            self.ready.push_back(entry);
-        }
-        self.ready.iter().any(|(event, _, _)| match event {
+        while self.ready.len() < READ_AHEAD && self.queue_ready() {}
+        self.ready.iter().any(|entry| match &entry.event {
             Ok(Event::Key(key)) => key.kind != KeyEventKind::Release,
             Ok(Event::Paste(_)) => true,
             Ok(Event::Mouse(mouse)) => matches!(mouse.kind, MouseEventKind::Down(_)),
@@ -130,33 +211,87 @@ impl<S: Source> TerminalInput<S> {
         })
     }
 
-    /// The next event. Cancel safe: it only waits before taking anything.
+    /// The next event. Cancel safe: what it takes while waiting is queued.
     pub(crate) async fn next(&mut self) -> Option<io::Result<Event>> {
-        let (event, read_at, read) = match self.ready.pop_front() {
-            Some(entry) => entry,
-            None => {
-                let event = self.source.next().await?;
-                (event, Instant::now(), self.read_number())
-            }
-        };
+        if self.ready.is_empty() && !self.queue_next().await {
+            return None;
+        }
+        if self.pastes_as_keys
+            && let Some(text) = self.take_paste().await
+        {
+            return Some(Ok(Event::Paste(text)));
+        }
+        let Queued {
+            event,
+            read_at,
+            read,
+            ..
+        } = self.ready.pop_front()?;
+        self.typed = self.typed.saturating_sub(1);
         self.read_at = read_at;
+        if pasted_keys::writes(&event) {
+            self.wrote_at = Some(read_at);
+        }
         if !escape(&event) {
             return Some(event);
         }
         // Several Option+arrows can come in one read (a held key, bunched
         // SSH packets, a slow frame), so this runs for every Escape, queued
         // or new: what else that read brought tops the queue up.
-        while self.ready.len() < LONGEST {
-            let Some(entry) = self.take_ready() else {
-                break;
-            };
-            let key = matches!(entry.0, Ok(Event::Key(_)));
-            self.ready.push_back(entry);
-            if !key {
+        while self.ready.len() < LONGEST
+            && self.queue_ready()
+            && matches!(
+                self.ready.back(),
+                Some(Queued {
+                    event: Ok(Event::Key(_)),
+                    ..
+                })
+            )
+        {}
+        Some(join(event, read, &mut self.ready))
+    }
+
+    /// The paste at the front of the queue, when the keys there are one.
+    async fn take_paste(&mut self) -> Option<String> {
+        if self.typed > 0 {
+            return None;
+        }
+        let mut run = pasted_keys::Run::default();
+        for entry in &self.ready {
+            if !run.add(entry) {
                 break;
             }
         }
-        Some(join(event, read, &mut self.ready))
+        loop {
+            while run.events == self.ready.len()
+                && self.queue_ready()
+                && self.ready.back().is_some_and(|entry| run.add(entry))
+            {}
+            // The rest of a paste can be a moment behind one of its Enters.
+            let Some(until) = run
+                .may_go_on_until(self.wrote_at)
+                .filter(|_| run.events == self.ready.len())
+            else {
+                break;
+            };
+            match tokio::time::timeout_at(until.into(), self.queue_next()).await {
+                Ok(true) => {
+                    if let Some(entry) = self.ready.back() {
+                        run.add(entry);
+                    }
+                }
+                Ok(false) | Err(_) => break,
+            }
+        }
+        let events = run.events;
+        let Some(text) = run.paste() else {
+            // Looked at once: they are handed out as the keys they are.
+            self.typed = events;
+            return None;
+        };
+        self.read_at = self.ready.drain(..events).next_back()?.read_at;
+        self.wrote_at = Some(self.read_at);
+        Some(text)
     }
 }
 
@@ -174,8 +309,8 @@ fn join(event: io::Result<Event>, read: u64, ready: &mut VecDeque<Queued>) -> io
     }
     let keys = ready
         .iter()
-        .map_while(|(event, _, from)| match event {
-            Ok(Event::Key(key)) if *from == read => Some(*key),
+        .map_while(|entry| match &entry.event {
+            Ok(Event::Key(key)) if entry.read == read => Some(*key),
             _ => None,
         })
         .collect::<Vec<_>>();
@@ -327,10 +462,15 @@ mod tests {
     fn read(events: Vec<KeyEvent>) -> Vec<KeyEvent> {
         let mut ready = events
             .into_iter()
-            .map(|key| (Ok(Event::Key(key)), Instant::now(), 1))
+            .map(|key| Queued {
+                event: Ok(Event::Key(key)),
+                since: Instant::now(),
+                read_at: Instant::now(),
+                read: 1,
+            })
             .collect::<VecDeque<_>>();
         let mut out = Vec::new();
-        while let Some((event, _, read)) = ready.pop_front() {
+        while let Some(Queued { event, read, .. }) = ready.pop_front() {
             let Ok(Event::Key(key)) = join(event, read, &mut ready) else {
                 panic!("not a key");
             };
@@ -512,5 +652,155 @@ mod tests {
         keys = typed("[A");
         keys.insert(1, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert_eq!(escaped_key(&keys), None);
+    }
+
+    /// A Windows console: what was written to it so far, and nothing more
+    /// until more is written.
+    struct Console(tokio::sync::mpsc::UnboundedReceiver<Event>);
+
+    impl Source for Console {
+        async fn next(&mut self) -> Option<io::Result<Event>> {
+            self.0.recv().await.map(Ok)
+        }
+
+        fn ready(&mut self) -> Option<io::Result<Event>> {
+            self.0.try_recv().ok().map(Ok)
+        }
+    }
+
+    type Written = tokio::sync::mpsc::UnboundedSender<Event>;
+
+    fn console() -> (Written, TerminalInput<Console>) {
+        let (written, source) = tokio::sync::mpsc::unbounded_channel();
+        let input = TerminalInput {
+            pastes_as_keys: true,
+            ..TerminalInput::reading(Console(source))
+        };
+        (written, input)
+    }
+
+    /// Writes the keys that type `text`, each pressed and let go.
+    fn write(to: &Written, text: &str) {
+        for character in text.chars() {
+            let (code, modifiers) = match character {
+                '\n' => (KeyCode::Enter, KeyModifiers::NONE),
+                '\t' => (KeyCode::Tab, KeyModifiers::NONE),
+                c if c.is_uppercase() => (KeyCode::Char(c), KeyModifiers::SHIFT),
+                c => (KeyCode::Char(c), KeyModifiers::NONE),
+            };
+            for kind in [KeyEventKind::Press, KeyEventKind::Release] {
+                to.send(Event::Key(KeyEvent::new_with_kind(code, modifiers, kind)))
+                    .unwrap();
+            }
+        }
+    }
+
+    /// What the prompt makes of the next events, until the terminal has been
+    /// silent for a while: text typed as it is, an Enter as `⏎` and a paste
+    /// between `«»`.
+    async fn prompt(input: &mut TerminalInput<Console>) -> String {
+        let mut out = String::new();
+        while let Ok(Some(Ok(event))) =
+            tokio::time::timeout(Duration::from_millis(200), input.next()).await
+        {
+            match event {
+                Event::Paste(text) => out.extend(["«", &text, "»"]),
+                Event::Key(key) if key.kind == KeyEventKind::Press => match key.code {
+                    KeyCode::Char(character) => out.push(character),
+                    KeyCode::Enter => out.push('⏎'),
+                    KeyCode::Tab => out.push('⇥'),
+                    _ => out.push('?'),
+                },
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// 46 messages went out in eight seconds, one for each line pasted into
+    /// the prompt on Windows.
+    #[tokio::test]
+    async fn lines_pasted_on_windows_are_one_paste_and_send_nothing() {
+        let (written, mut input) = console();
+        write(&written, "First line\n\tsecond, indented\n\nLast\n");
+        assert_eq!(
+            prompt(&mut input).await,
+            "«First line\n\tsecond, indented\n\nLast\n»"
+        );
+        // The next Enter is a person's.
+        write(&written, "\n");
+        assert_eq!(prompt(&mut input).await, "⏎");
+        // Where the terminal sends pastes as pastes, keys stay keys.
+        input.pastes_as_keys = false;
+        write(&written, "a\nb");
+        assert_eq!(prompt(&mut input).await, "a⏎b");
+    }
+
+    #[tokio::test]
+    async fn a_paste_written_in_pieces_never_sends_at_a_line_end() {
+        for pieces in [
+            ["One line\n", "and another\nand more"],
+            ["One line", "\nand another\nand more"],
+            ["One line\nand", " another\nand more"],
+        ] {
+            let (written, mut input) = console();
+            let writing = tokio::spawn(async move {
+                for piece in pieces {
+                    write(&written, piece);
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                written
+            });
+            let seen = prompt(&mut input).await;
+            assert!(!seen.contains('⏎'), "{pieces:?}: {seen}");
+            assert_eq!(seen.replace(['«', '»'], ""), pieces.concat());
+            drop(writing.await.unwrap());
+        }
+    }
+
+    /// The loop drops the wait for a key whenever something else comes up:
+    /// the paste under way is still whole, and its end still comes.
+    #[tokio::test]
+    async fn a_paste_survives_waits_that_are_dropped() {
+        let (written, mut input) = console();
+        write(&written, "One line\nanother\n");
+        for _ in 0..3 {
+            let dropped = tokio::time::timeout(Duration::from_millis(5), input.next()).await;
+            assert!(dropped.is_err(), "more could still come");
+        }
+        write(&written, "the last");
+        assert_eq!(prompt(&mut input).await, "«One line\nanother\nthe last»");
+    }
+
+    /// Keys typed while the screen was busy all come at once too, but a hand
+    /// had the whole wait to type them.
+    #[tokio::test]
+    async fn keys_typed_during_a_slow_frame_still_send() {
+        let (written, mut input) = console();
+        write(&written, "a");
+        assert_eq!(prompt(&mut input).await, "a");
+        std::thread::sleep(Duration::from_millis(400));
+        write(&written, "yes\nno\n");
+        assert_eq!(prompt(&mut input).await, "yes⏎no⏎");
+    }
+
+    /// One line and an Enter is a message to send, however fast it came: a
+    /// dictation tool or a script types so.
+    #[tokio::test]
+    async fn one_line_and_an_enter_is_sent() {
+        let (written, mut input) = console();
+        write(&written, "Fix the tests\n");
+        assert_eq!(prompt(&mut input).await, "Fix the tests⏎");
+    }
+
+    #[tokio::test]
+    async fn a_shortcut_ends_a_paste_and_stays_a_key() {
+        let (written, mut input) = console();
+        write(&written, "One\ntwo");
+        written
+            .send(Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)))
+            .unwrap();
+        write(&written, "x");
+        assert_eq!(prompt(&mut input).await, "«One\ntwo»?x");
     }
 }
