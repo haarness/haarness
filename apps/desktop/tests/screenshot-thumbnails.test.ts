@@ -264,15 +264,21 @@ test("thumbnails are kept while their file stays the same, and a swapped file is
     // Opening the dialog again draws nothing new.
     await thumbnails(listed);
     assert.equal(fake.calls.length, 3);
-    // A changed screenshot is drawn again.
-    await writeFile(join(folder, "a.png"), png(1000, 1000));
+    // A changed screenshot is drawn again. Its size stays the same, and two writes can fall in one tick of Windows'
+    // clock, so each change gets a time of its own.
+    const change = async (width: number, seconds: number) => {
+      await writeFile(join(folder, "a.png"), png(width, 1000));
+      const at = new Date(Date.now() + seconds * 1000);
+      await utimes(join(folder, "a.png"), at, at);
+    };
+    await change(1000, 10);
     listed = await listScreenshots(folder);
     await thumbnails(listed);
     assert.deepEqual(fake.calls.slice(3), ["system a.png 210x210"]);
     // Changed after it was listed, or made a link to another file: not drawn, and not kept.
     const a = listed.find((entry) => entry.name === "a.png")!;
     const b = listed.find((entry) => entry.name === "b.png")!;
-    await writeFile(join(folder, "a.png"), png(1200, 1000));
+    await change(1200, 20);
     await rm(join(folder, "b.png"));
     await symlink(join(folder, "elsewhere.png"), join(folder, "b.png"));
     const fresh = fakeImages({});
